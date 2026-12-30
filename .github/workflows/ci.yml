@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            bin: blood-bash-optimizer
+          - target: macos-arm64
+            os: macos-15
+            bin: blood-bash-optimizer
+          - target: windows-x86_64
+            os: windows-latest
+            bin: blood-bash-optimizer.exe
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Blood
+        uses: ./.github/actions/setup-blood
+
+      - name: Fetch packages
+        shell: bash
+        run: blood pkg fetch
+
+      - name: Check
+        shell: bash
+        run: blood check
+
+      - name: Lint
+        shell: bash
+        run: |
+          blood lint \
+            archive.blood archive_tests.blood \
+            redact.blood redact_tests.blood \
+            compress.blood compress_tests.blood \
+            hook.blood hook_tests.blood \
+            main.blood
+
+      - name: Test
+        shell: bash
+        run: blood test
+
+      - name: Build release binary
+        shell: bash
+        env:
+          BIN_NAME: ${{ matrix.bin }}
+        run: |
+          mkdir -p _local
+          blood build --release -o "_local/$BIN_NAME"
+
+      - name: Smoke test (POSIX)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          BIN_PATH: _local/${{ matrix.bin }}
+        run: |
+          python3 - "$BIN_PATH" <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          bin_path = os.path.abspath(sys.argv[1])
+
+          ver = subprocess.run([bin_path, "version"], capture_output=True, check=True)
+          ver_text = ver.stdout.decode("utf-8")
+          assert "blood-bash-optimizer" in ver_text, f"unexpected version: {ver_text!r}"
+
+          hlp = subprocess.run([bin_path, "--help"], capture_output=True, check=True)
+          hlp_text = hlp.stdout.decode("utf-8")
+          assert "hook" in hlp_text and "expand" in hlp_text, f"unexpected help: {hlp_text!r}"
+
+          header = "NAMESPACE   NAME                          READY   STATUS             RESTARTS   AGE"
+          rows = [header]
+          for i in range(1, 81):
+              if i == 65:
+                  rows.append(f"prod        payments-api-pod-{i:02d}           0/1     CrashLoopBackOff   7          12m")
+              else:
+                  rows.append(f"default     web-worker-pod-{i:02d}             1/1     Running            0          4d")
+          raw_stdout = "\n".join(rows) + "\n"
+
+          payload = {
+              "hook_event_name": "PostToolUse",
+              "tool_name": "Bash",
+              "session_id": "ci-smoke",
+              "tool_use_id": "toolu_ci_01",
+              "tool_input": {"command": "kubectl get pods -A"},
+              "tool_response": {
+                  "stdout": raw_stdout,
+                  "stderr": "",
+                  "interrupted": False,
+                  "isImage": False,
+              },
+          }
+
+          with tempfile.TemporaryDirectory() as tmp:
+              db_path = os.path.join(tmp, "archive.db")
+              env = os.environ.copy()
+              env["BBO_DB_PATH"] = db_path
+              hook_proc = subprocess.run(
+                  [bin_path, "hook"],
+                  input=json.dumps(payload).encode("utf-8"),
+                  capture_output=True,
+                  env=env,
+                  check=True,
+              )
+              out_text = hook_proc.stdout.decode("utf-8")
+              assert out_text.strip(), "expected compressed JSON output from hook"
+              resp = json.loads(out_text)
+              updated = resp["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+              assert "CrashLoopBackOff" in updated, f"row 65 status missing: {updated!r}"
+              assert "payments-api-pod-65" in updated, f"row 65 pod missing: {updated!r}"
+
+              match = re.search(r"expand\s+([A-Za-z0-9_-]+)\]", updated)
+              assert match, f"archive id missing from footer: {updated!r}"
+              archive_id = match.group(1)
+
+              exp_proc = subprocess.run(
+                  [bin_path, "expand", archive_id, "--db", db_path],
+                  capture_output=True,
+                  check=True,
+              )
+              expanded = exp_proc.stdout.decode("utf-8")
+              assert expanded == raw_stdout, "expanded output did not match original raw stdout"
+
+          print(f"smoke ok: version={ver_text.strip()} archive_id={archive_id}")
+          PY
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BIN_PATH: _local/${{ matrix.bin }}
+        run: |
+          @'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          bin_path = os.path.abspath(sys.argv[1])
+
+          ver = subprocess.run([bin_path, "version"], capture_output=True, check=True)
+          ver_text = ver.stdout.decode("utf-8")
+          assert "blood-bash-optimizer" in ver_text, f"unexpected version: {ver_text!r}"
+
+          hlp = subprocess.run([bin_path, "--help"], capture_output=True, check=True)
+          hlp_text = hlp.stdout.decode("utf-8")
+          assert "hook" in hlp_text and "expand" in hlp_text, f"unexpected help: {hlp_text!r}"
+
+          header = "NAMESPACE   NAME                          READY   STATUS             RESTARTS   AGE"
+          rows = [header]
+          for i in range(1, 81):
+              if i == 65:
+                  rows.append(f"prod        payments-api-pod-{i:02d}           0/1     CrashLoopBackOff   7          12m")
+              else:
+                  rows.append(f"default     web-worker-pod-{i:02d}             1/1     Running            0          4d")
+          raw_stdout = "\n".join(rows) + "\n"
+
+          payload = {
+              "hook_event_name": "PostToolUse",
+              "tool_name": "Bash",
+              "session_id": "ci-smoke",
+              "tool_use_id": "toolu_ci_01",
+              "tool_input": {"command": "kubectl get pods -A"},
+              "tool_response": {
+                  "stdout": raw_stdout,
+                  "stderr": "",
+                  "interrupted": False,
+                  "isImage": False,
+              },
+          }
+
+          with tempfile.TemporaryDirectory() as tmp:
+              db_path = os.path.join(tmp, "archive.db")
+              env = os.environ.copy()
+              env["BBO_DB_PATH"] = db_path
+              hook_proc = subprocess.run(
+                  [bin_path, "hook"],
+                  input=json.dumps(payload).encode("utf-8"),
+                  capture_output=True,
+                  env=env,
+                  check=True,
+              )
+              out_text = hook_proc.stdout.decode("utf-8")
+              assert out_text.strip(), "expected compressed JSON output from hook"
+              resp = json.loads(out_text)
+              updated = resp["hookSpecificOutput"]["updatedToolOutput"]["stdout"]
+              assert "CrashLoopBackOff" in updated, f"row 65 status missing: {updated!r}"
+              assert "payments-api-pod-65" in updated, f"row 65 pod missing: {updated!r}"
+
+              match = re.search(r"expand\s+([A-Za-z0-9_-]+)\]", updated)
+              assert match, f"archive id missing from footer: {updated!r}"
+              archive_id = match.group(1)
+
+              exp_proc = subprocess.run(
+                  [bin_path, "expand", archive_id, "--db", db_path],
+                  capture_output=True,
+                  check=True,
+              )
+              expanded = exp_proc.stdout.decode("utf-8")
+              assert expanded == raw_stdout, "expanded output did not match original raw stdout"
+
+          print(f"smoke ok: version={ver_text.strip()} archive_id={archive_id}")
+          '@ | python - $env:BIN_PATH
+          if ($LASTEXITCODE -ne 0) {
+            throw "smoke test failed with exit code $LASTEXITCODE"
+          }

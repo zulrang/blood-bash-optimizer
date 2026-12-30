@@ -28,6 +28,10 @@ Zero daemons, zero C FFI dependencies, and ~3–6 ms typical runtime.
 4. **`stats [--db PATH]`** — Reports archived entry count, byte savings, `db_bytes`, and `last_prune_at`.
 5. **`version` / `help` / `--help`** — Version and CLI usage.
 
+## Releases
+
+Prebuilt binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`), along with `SHA256SUMS.txt`, are built in GitHub Actions and published on [GitHub Releases](https://github.com/zulrang/blood-bash-optimizer/releases) for every `v*` tag.
+
 ## Build & test
 
 Requires Blood `0.0.26`:

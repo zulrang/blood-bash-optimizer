@@ -1,0 +1,197 @@
+name: Setup Blood
+description: Install Blood 0.0.26 and required Clang/LLVM toolchain with pinned SHA-256 verification on Linux, macOS, and Windows.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang and LLD (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v clang >/dev/null || ! command -v lld >/dev/null; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+        fi
+        clang --version
+
+    - name: Verify Clang (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        clang --version
+
+    - name: Install Blood 0.0.26 (POSIX)
+      if: runner.os == 'Linux' || runner.os == 'macOS'
+      shell: bash
+      env:
+        BLOOD_VERSION: "0.0.26"
+        INSTALL_SH_SHA256: "274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
+        CHECKSUMS_SHA256: "52d9e93dadad7a858957e3ec37fc831cbd6251f8b777c04eb5026dcd41285f61"
+        LINUX_ARCHIVE_SHA256: "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+        MACOS_ARCHIVE_SHA256: "d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+      run: |
+        set -euo pipefail
+        verify_sha256() {
+          local file="$1"
+          local expected="$2"
+          local actual
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$file" | awk '{print $1}')"
+          else
+            actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+          fi
+          if [ "$actual" != "$expected" ]; then
+            echo "SHA-256 mismatch for $file: expected $expected, got $actual" >&2
+            exit 1
+          fi
+        }
+
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          archive_sha="$LINUX_ARCHIVE_SHA256"
+        else
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          archive_sha="$MACOS_ARCHIVE_SHA256"
+        fi
+
+        dir="$RUNNER_TEMP/blood-install"
+        rm -rf "$dir"
+        mkdir -p "$dir"
+        chmod 700 "$dir"
+
+        curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+          "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" \
+          -o "$dir/install.sh"
+        curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+          "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/SHA256SUMS.txt" \
+          -o "$dir/SHA256SUMS.txt"
+        curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+          "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+          -o "$dir/${archive}"
+
+        verify_sha256 "$dir/install.sh" "$INSTALL_SH_SHA256"
+        verify_sha256 "$dir/SHA256SUMS.txt" "$CHECKSUMS_SHA256"
+        verify_sha256 "$dir/${archive}" "$archive_sha"
+
+        sh "$dir/install.sh" \
+          --root "$HOME/.blood" \
+          --repo anomalyco/blood \
+          --version "$BLOOD_VERSION" \
+          --archive "$dir/${archive}" \
+          --checksums "$dir/SHA256SUMS.txt"
+
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+        "$HOME/.blood/bin/blood" --version
+
+    - name: Cache LLVM 21.1.8 (Windows)
+      if: runner.os == 'Windows'
+      id: llvm-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/llvm-21.1.8
+        key: llvm-windows-x86_64-21.1.8-749d22f5
+
+    - name: Install LLVM 21.1.8 (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        LLVM_VERSION: "21.1.8"
+        LLVM_ARCHIVE: "clang+llvm-21.1.8-x86_64-pc-windows-msvc.tar.xz"
+        LLVM_SHA256: "749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47"
+        CACHE_HIT: ${{ steps.llvm-cache.outputs.cache-hit }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $llvmRoot = Join-Path $env:RUNNER_TEMP "llvm-$env:LLVM_VERSION"
+        $llvmBin = Join-Path $llvmRoot "bin"
+        $clangExe = Join-Path $llvmBin "clang.exe"
+        $lldExe = Join-Path $llvmBin "lld-link.exe"
+        $llvmDll = Join-Path $llvmBin "LLVM-C.dll"
+
+        if ($env:CACHE_HIT -ne "true" -or -not (Test-Path -LiteralPath $llvmDll)) {
+          $dlDir = Join-Path $env:RUNNER_TEMP "llvm-download"
+          New-Item -ItemType Directory -Force -Path $dlDir | Out-Null
+          $archivePath = Join-Path $dlDir $env:LLVM_ARCHIVE
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$env:LLVM_ARCHIVE"
+          Invoke-WebRequest -Uri $url -OutFile $archivePath -UseBasicParsing
+
+          $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:LLVM_SHA256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for $archivePath`: expected $env:LLVM_SHA256, got $actual"
+          }
+
+          if (Test-Path -LiteralPath $llvmRoot) {
+            Remove-Item -Recurse -Force -LiteralPath $llvmRoot
+          }
+          New-Item -ItemType Directory -Force -Path $llvmRoot | Out-Null
+          & tar.exe -xf $archivePath --strip-components=1 -C $llvmRoot
+          if ($LASTEXITCODE -ne 0) {
+            throw "tar.exe failed with exit code $LASTEXITCODE"
+          }
+          Remove-Item -Recurse -Force -LiteralPath $dlDir
+        }
+
+        foreach ($required in @($clangExe, $lldExe, $llvmDll)) {
+          if (-not (Test-Path -LiteralPath $required)) {
+            throw "Missing required LLVM component: $required"
+          }
+        }
+
+        $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        "BLOOD_LLVM_DLL=$llvmDll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "BLOOD_LIBLLVM=$llvmDll" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        "BLOOD_WIN_DIRECT_LLD=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+        & $clangExe --version
+
+    - name: Install Blood 0.0.26 (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BLOOD_VERSION: "0.0.26"
+        INSTALL_PS1_SHA256: "1c80c4dfb0140b60b75ca2821d3651321e045806b4325b7913be9db40be9d156"
+        CHECKSUMS_SHA256: "52d9e93dadad7a858957e3ec37fc831cbd6251f8b777c04eb5026dcd41285f61"
+        WINDOWS_ARCHIVE_SHA256: "99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb"
+      run: |
+        $ErrorActionPreference = "Stop"
+        function Assert-Sha256([string]$Path, [string]$Expected) {
+          $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $Expected.ToLowerInvariant()) {
+            throw "SHA-256 mismatch for $Path`: expected $Expected, got $actual"
+          }
+        }
+
+        $dir = Join-Path $env:RUNNER_TEMP "blood-install"
+        if (Test-Path -LiteralPath $dir) {
+          Remove-Item -Recurse -Force -LiteralPath $dir
+        }
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+        $archiveName = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+        $installPs1 = Join-Path $dir "install.ps1"
+        $checksums = Join-Path $dir "SHA256SUMS.txt"
+        $archivePath = Join-Path $dir $archiveName
+
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $installPs1 -UseBasicParsing
+        Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/SHA256SUMS.txt" -OutFile $checksums -UseBasicParsing
+        Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$archiveName" -OutFile $archivePath -UseBasicParsing
+
+        Assert-Sha256 -Path $installPs1 -Expected $env:INSTALL_PS1_SHA256
+        Assert-Sha256 -Path $checksums -Expected $env:CHECKSUMS_SHA256
+        Assert-Sha256 -Path $archivePath -Expected $env:WINDOWS_ARCHIVE_SHA256
+
+        $bloodRoot = Join-Path $env:USERPROFILE ".blood"
+        powershell -NoProfile -ExecutionPolicy Bypass -File $installPs1 `
+          -Version $env:BLOOD_VERSION `
+          -InstallRoot $bloodRoot `
+          -ArchivePath $archivePath `
+          -ChecksumsPath $checksums `
+          -ExpectedSha256 $env:WINDOWS_ARCHIVE_SHA256 `
+          -NoPathUpdate
+        if ($LASTEXITCODE -ne 0) {
+          throw "install.ps1 failed with exit code $LASTEXITCODE"
+        }
+
+        $bloodBin = Join-Path $bloodRoot "bin"
+        $bloodBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        & (Join-Path $bloodBin "blood.exe") --version
