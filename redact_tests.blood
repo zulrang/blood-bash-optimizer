@@ -1,0 +1,161 @@
+namespace blood_bash_optimizer
+
+test "redact aws access key" {
+    let pfx = "AKIA"
+    let fake_key = "${pfx}0123456789ABCDEF"
+    let raw = "aws_access_key_id = $fake_key\nother line"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_key)
+    assert got.contains("[REDACTED]")
+    assert got.contains("other line")
+}
+
+test "redact sk api key" {
+    let pfx = "sk-"
+    let fake_sk = "${pfx}synthproj0123456789abcdefXYZ"
+    let raw = "Authorization env: $fake_sk done"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_sk)
+    assert got == "Authorization env: [REDACTED] done"
+}
+
+test "redact github pat" {
+    let pfx = "ghp_"
+    let fake_pat = "${pfx}synth0123456789abcdefghijKLMN"
+    let raw = "token header $fake_pat"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_pat)
+    assert got == "token header [REDACTED]"
+}
+
+test "redact bearer token" {
+    let fake_tok = "syntheticBearerTokenValue1234567890"
+    let raw = "Authorization: Bearer $fake_tok\nHost: example.com"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_tok)
+    assert got.contains("Authorization: Bearer [REDACTED]")
+    assert got.contains("Host: example.com")
+}
+
+test "redact pem private key block" {
+    let beg = "-----BEGIN"
+    let end = "-----END"
+    let header = "$beg RSA PRIVATE KEY-----"
+    let body = "MIIEowIBAAKCAQEAsyntheticFakeKeyBodyForUnitTestingOnly"
+    let footer = "$end RSA PRIVATE KEY-----"
+    let raw = "before\n$header\n$body\n$footer\nafter"
+    let got = redact_secrets(raw)
+    assert !got.contains(body)
+    assert !got.contains(header)
+    assert got == "before\n[REDACTED]\nafter"
+}
+
+test "redact url password" {
+    let fake_pw = "s3cr3tP4ssword"
+    let raw = "DATABASE_URL=postgres://appuser:$fake_pw@db.local:5432/mydb"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_pw)
+    assert got.contains("postgres://appuser:[REDACTED]@db.local:5432/mydb")
+}
+
+test "redact key value secrets" {
+    let fake_val = "synthApiKeyValue98765"
+    let raw = "API_KEY=$fake_val\nDB_PASSWORD=\"superSecretDbPass\"\nflag=true"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_val)
+    assert !got.contains("superSecretDbPass")
+    assert got.contains("API_KEY=[REDACTED]")
+    assert got.contains("DB_PASSWORD=\"[REDACTED]\"")
+    assert got.contains("flag=true")
+}
+
+test "redact jwt and google and slack tokens" {
+    let fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.syntheticSignature12345"
+    let pfx = "xoxb-"
+    let fake_slack = "${pfx}111111111111-222222222222-synthSlackToken"
+    let raw = "jwt=$fake_jwt slack=$fake_slack"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_jwt)
+    assert !got.contains(fake_slack)
+    assert got.contains("[REDACTED]")
+}
+
+test "redact leaves normal code and logs untouched" {
+    let raw = "fn main() -> u64 {\n    let token = 42\n    if token == 42 {\n        let url = \"https://example.com/api/v1/items\"\n        println(\"status=ok count=10\")\n    }\n    0\n}\n"
+    let got = redact_secrets(raw)
+    assert got == raw
+}
+
+test "redact does not double redact or touch comparisons" {
+    let raw = "password=[REDACTED]\nif password == \"expected\" { return true }\nAPI_KEY=$$MY_ENV_KEY\n"
+    let got = redact_secrets(raw)
+    assert got == raw
+}
+
+test "redact json yaml basic and slack xoxr xoxs" {
+    let json_raw = "{\"api_key\": \"supersecretvalue\", \"ok\": true}"
+    let json_got = redact_secrets(json_raw)
+    assert !json_got.contains("supersecretvalue")
+    assert json_got == "{\"api_key\": \"[REDACTED]\", \"ok\": true}"
+
+    let yaml_raw = "host: localhost\npassword: mysecretpass\nport: 5432"
+    let yaml_got = redact_secrets(yaml_raw)
+    assert !yaml_got.contains("mysecretpass")
+    assert yaml_got == "host: localhost\npassword: [REDACTED]\nport: 5432"
+
+    let basic_val = "dXNlcjpwYXNzd29yZA=="
+    let basic_raw = "Authorization: Basic $basic_val\nAccept: */*"
+    let basic_got = redact_secrets(basic_raw)
+    assert !basic_got.contains(basic_val)
+    assert basic_got == "Authorization: Basic [REDACTED]\nAccept: */*"
+
+    let pr = "xoxr-"
+    let ps = "xoxs-"
+    let tok_r = "${pr}1234567890-abcdef123456"
+    let tok_s = "${ps}9876543210-fedcba654321"
+    let slack_raw = "r=$tok_r s=$tok_s"
+    let slack_got = redact_secrets(slack_raw)
+    assert !slack_got.contains(tok_r)
+    assert !slack_got.contains(tok_s)
+    assert slack_got == "r=[REDACTED] s=[REDACTED]"
+}
+
+test "redact markdown url preserves closing paren and path" {
+    let fake_pw = "s3cr3t"
+    let raw = "see [repo](https://alice:$fake_pw@example.com/org/repo) and [ok](https://example.com:8080) mail@host"
+    let got = redact_secrets(raw)
+    assert !got.contains(fake_pw)
+    assert got == "see [repo](https://alice:[REDACTED]@example.com/org/repo) and [ok](https://example.com:8080) mail@host"
+}
+
+test "redact quoted env placeholder and escaped quote" {
+    let env_raw = "password=\"$$MY_PASS\" token=\"$${API_KEY}\" secret='$$VAR'"
+    assert redact_secrets(env_raw) == env_raw
+
+    let esc_raw = "password=\"foo\\\"bar\" next=ok"
+    let esc_got = redact_secrets(esc_raw)
+    assert !esc_got.contains("foo")
+    assert !esc_got.contains("bar")
+    assert esc_got == "password=\"[REDACTED]\" next=ok"
+}
+
+test "redact unclosed pem stops at blank line" {
+    let beg = "-----BEGIN"
+    let header = "$beg RSA PRIVATE KEY-----"
+    let body = "MIIEowIBAAKCAQEAsyntheticFakeKeyBodyLineOne"
+    let raw = "before\n$header\n$body\n\ntrailing log line\nstill here"
+    let got = redact_secrets(raw)
+    assert !got.contains(header)
+    assert !got.contains(body)
+    assert got == "before\n[REDACTED]\n\ntrailing log line\nstill here"
+}
+
+test "redactor reused across multiple calls" {
+    let r = Redactor.new()
+    let g1 = r.redact("api_key: firstSecretValue123")
+    let g2 = r.redact("plain safe output with no credentials")
+    let g3 = r.redact("Authorization: Basic dXNlcjpwYXNzd29yZA==")
+    assert g1 == "api_key: [REDACTED]"
+    assert g2 == "plain safe output with no credentials"
+    assert g3 == "Authorization: Basic [REDACTED]"
+}

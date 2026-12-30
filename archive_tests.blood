@@ -1,0 +1,290 @@
+namespace blood_bash_optimizer
+
+priv fn make_test_payload(seed: str, lines: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..lines {
+        b.push_str("line ")
+        b.push_u64(i)
+        b.push_str(" [")
+        b.push_str(seed)
+        b.push_str("] status=ok output=sample_repeating_text_for_zstd\n")
+    }
+    b
+}
+
+test "store load zstd roundtrip" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-rt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let payload = make_test_payload("roundtrip", 120)
+        let stored = store_output(db_path, "sess-1", "echo test", payload.view_of(), 1_700_000_000)?
+        assert stored.id.len() == 16
+        assert stored.raw_bytes == payload.len()
+        assert stored.compressed_bytes > 0
+        assert stored.compressed_bytes < stored.raw_bytes
+
+        let loaded_opt = load_output(db_path, stored.id)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert std.bytes.eq(loaded.view_of(), payload.view_of())
+    }
+}
+
+test "load missing id returns none" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-miss")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let payload = make_test_payload("exists", 4)
+        let _ = store_output(db_path, "sess-1", "cmd", payload.view_of(), 1_700_000_000)?
+
+        let missing = load_output(db_path, "0000000000000000")?
+        assert missing.is_none()
+
+        let missing_file = load_output(std.path.join(td.path(), "nope.db"), "0000000000000000")?
+        assert missing_file.is_none()
+    }
+}
+
+test "dedup and idempotent overwrite" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-dedup")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let payload = make_test_payload("same", 20)
+        let first = store_output(db_path, "sess-1", "cmd-a", payload.view_of(), 100)?
+        let second = store_output(db_path, "sess-2", "cmd-b", payload.view_of(), 200)?
+        assert first.id == second.id
+        assert count_outputs(db_path)? == 1
+
+        let loaded_opt = load_output(db_path, first.id)?
+        let .Some(loaded) = loaded_opt else { assert false; return }
+        assert std.bytes.eq(loaded.view_of(), payload.view_of())
+    }
+}
+
+test "prune by age and max rows" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-prune")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let p1 = make_test_payload("p1", 5)
+        let p2 = make_test_payload("p2", 5)
+        let p3 = make_test_payload("p3", 5)
+        let p4 = make_test_payload("p4", 5)
+        let s1 = store_output(db_path, "s", "c1", p1.view_of(), 1000)?
+        let s2 = store_output(db_path, "s", "c2", p2.view_of(), 1900)?
+        let s3 = store_output(db_path, "s", "c3", p3.view_of(), 1950)?
+        let s4 = store_output(db_path, "s", "c4", p4.view_of(), 1990)?
+        assert count_outputs(db_path)? == 4
+
+        // max_age_secs = 200 at now = 2000 => cutoff = 1800 => removes s1 (1000)
+        let del_age = prune_old(db_path, 200, 100, 2000)?
+        assert del_age == 1
+        assert count_outputs(db_path)? == 3
+        assert load_output(db_path, s1.id)?.is_none()
+        assert load_output(db_path, s2.id)?.is_some()
+
+        // max_rows = 2 => keeps s4 (1990), s3 (1950); removes s2 (1900)
+        let del_rows = prune_old(db_path, 0, 2, 2000)?
+        assert del_rows == 1
+        assert count_outputs(db_path)? == 2
+        assert load_output(db_path, s2.id)?.is_none()
+        assert load_output(db_path, s3.id)?.is_some()
+        assert load_output(db_path, s4.id)?.is_some()
+    }
+}
+
+test "fts5 virtual table via sql" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-fts5")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "fts.db")
+
+        // Record whether open_rw requires an existing file (e.g. via ensure_private_file).
+        let raw_open = try bsqlite.Database.open_rw(db_path)
+        match raw_open {
+            .Ok(db0) => bsqlite.Database.close(move db0)
+            .Err(e) => std.sys.Stdio.eprintln("fts5 check: open_rw on missing file failed: ${bsqlite.error_text(e)}")
+        }
+
+        let db = open_db(db_path, DEFAULT_BUSY_TIMEOUT_MS)?
+        defer bsqlite.Database.close(move db)
+        let create_unindexed = try db.exec("CREATE VIRTUAL TABLE docs_u USING fts5(id UNINDEXED, command, body);")
+        match create_unindexed {
+            .Ok(_) => std.sys.Stdio.eprintln("fts5 check: UNINDEXED accepted")
+            .Err(e) => std.sys.Stdio.eprintln("fts5 check: UNINDEXED rejected: ${bsqlite.error_text(e)}")
+        }
+        let _ = db.exec("CREATE VIRTUAL TABLE docs USING fts5(command, body);")?
+        let _ = db.exec("INSERT INTO docs (command, body) VALUES ('cargo test', 'running 42 tests ok'), ('git status', 'nothing to commit clean');")?
+        let rs = db.query("SELECT command, body FROM docs WHERE docs MATCH 'cargo';")?
+        assert rs.len() == 1
+        let .Some(cmd_cell) = rs.cell(0, 0) else { assert false; return }
+        assert (cmd_cell.as_str() ?? "") == "cargo test"
+    }
+}
+
+test "compute_key matches stored output id" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-key")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let payload = "deterministic output payload\nwith multiple lines\n"
+        let expected_id = compute_key(payload)
+        assert expected_id.len() == KEY_HEX_LEN
+        assert expected_id == short_key(payload)
+
+        let stored = store_output(db_path, "sess-k", "echo hi", payload, 1_700_000_000)?
+        assert stored.id == expected_id
+    }
+}
+
+test "store_output_with_retry_and_prune throttles and disables" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-autoprune")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let policy = PrunePolicy {
+            interval_secs: 100
+            max_age_secs: 500
+            max_rows: 2
+        }
+
+        // Seed 2 old rows without auto-prune (interval_secs = 0).
+        let disabled = PrunePolicy { interval_secs: 0, max_age_secs: 10, max_rows: 1 }
+        let retries: u64 = 0
+        let old1 = store_output_with_retry_and_prune(
+            db_path,
+            "s",
+            "old1",
+            make_test_payload("old1", 4).view_of(),
+            1000,
+            true,
+            5,
+            disabled,
+            mut retries,
+        )?
+        let old2 = store_output_with_retry_and_prune(
+            db_path,
+            "s",
+            "old2",
+            make_test_payload("old2", 4).view_of(),
+            1100,
+            true,
+            5,
+            disabled,
+            mut retries,
+        )?
+        assert count_outputs(db_path)? == 2
+        assert archive_stats(db_path)?.last_prune_at == 0
+
+        // First eligible write at 2000 triggers auto-prune, deleting old1 & old2 (age > 500).
+        let w1 = store_output_with_retry_and_prune(
+            db_path,
+            "s",
+            "w1",
+            make_test_payload("w1", 4).view_of(),
+            2000,
+            true,
+            5,
+            policy,
+            mut retries,
+        )?
+        assert count_outputs(db_path)? == 1
+        assert load_output(db_path, old1.id)?.is_none()
+        assert load_output(db_path, old2.id)?.is_none()
+        assert load_output(db_path, w1.id)?.is_some()
+        assert archive_stats(db_path)?.last_prune_at == 2000
+
+        // Immediate subsequent writes within interval_secs (2010, 2020) are throttled and do NOT enforce max_rows = 2.
+        let w2 = store_output_with_retry_and_prune(
+            db_path,
+            "s",
+            "w2",
+            make_test_payload("w2", 4).view_of(),
+            2010,
+            true,
+            5,
+            policy,
+            mut retries,
+        )?
+        let w3 = store_output_with_retry_and_prune(
+            db_path,
+            "s",
+            "w3",
+            make_test_payload("w3", 4).view_of(),
+            2020,
+            true,
+            5,
+            policy,
+            mut retries,
+        )?
+        assert count_outputs(db_path)? == 3
+        assert archive_stats(db_path)?.last_prune_at == 2000
+
+        // Write at 2100 (last_prune_at + interval_secs) triggers auto-prune again, keeping only newest 2 rows (w4, w3).
+        let w4 = store_output_with_retry_and_prune(
+            db_path,
+            "s",
+            "w4",
+            make_test_payload("w4", 4).view_of(),
+            2100,
+            true,
+            5,
+            policy,
+            mut retries,
+        )?
+        assert count_outputs(db_path)? == 2
+        assert load_output(db_path, w1.id)?.is_none()
+        assert load_output(db_path, w2.id)?.is_none()
+        assert load_output(db_path, w3.id)?.is_some()
+        assert load_output(db_path, w4.id)?.is_some()
+        assert archive_stats(db_path)?.last_prune_at == 2100
+    }
+}
+
+test "prune_old on missing db returns zero without creating file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-prune-miss")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "does-not-exist.db")
+
+        let deleted = prune_old(db_path, 60, 10, 5000)?
+        assert deleted == 0
+        let exists = std.sys.Fs.exists(db_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        assert !exists
+    }
+}
+
+test "archive_stats reports db_bytes and last_prune_at" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-stats")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let empty_stats = archive_stats(db_path)?
+        assert empty_stats.count == 0
+        assert empty_stats.db_bytes == 0
+        assert empty_stats.last_prune_at == 0
+
+        let _ = store_output(db_path, "s", "cmd", make_test_payload("stats", 20).view_of(), 3000)?
+        let before_prune = archive_stats(db_path)?
+        assert before_prune.count == 1
+        assert before_prune.db_bytes > 0
+        assert before_prune.last_prune_at == 0
+
+        let _ = prune_old(db_path, 100, 10, 3050)?
+        let after_prune = archive_stats(db_path)?
+        assert after_prune.count == 1
+        assert after_prune.db_bytes > 0
+        assert after_prune.last_prune_at == 3050
+    }
+}

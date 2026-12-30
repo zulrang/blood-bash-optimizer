@@ -1,0 +1,410 @@
+namespace blood_bash_optimizer
+
+priv fn make_hook_grep_stdout() -> str {
+    let b = std.bytes.Bytes.new()
+    for fi in 0..24u64 {
+        for li in 1..6u64 {
+            b.push_str("src/mod_$fi/app.txt:$li:search_hit line $li with synthetic payload text\n")
+        }
+    }
+    let fake_sk = "sk-synthHookSecret0123456789ABCDEF"
+    b.push_str("src/config/env.txt:1:OPENAI_KEY=$fake_sk\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn build_bash_payload(command: str, stdout_txt: str, extra_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("session_id", "sess-hook-test")
+    w.field_str("tool_use_id", "tu_123")
+    w.field_str("tool_name", "Bash")
+    w.key("tool_input")
+    w.begin_object()
+    w.field_str("command", command)
+    w.end_object()
+    w.key("tool_response")
+    w.begin_object()
+    w.field_str("stdout", stdout_txt)
+    if !extra_json.is_empty() {
+        let _ = try w.field_raw("returnCodeInterpretation", extra_json)
+    }
+    w.field_str("stderr", "")
+    w.field_bool("interrupted", false)
+    w.field_bool("isImage", false)
+    w.field_bool("noOutputExpected", false)
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish(move w)
+}
+
+test "hook compresses bash grep output, preserves extra fields, and redacts archive" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let fake_sk = "sk-synthHookSecret0123456789ABCDEF"
+        let raw_stdout = make_hook_grep_stdout()
+        let payload = build_bash_payload("rg search_hit", raw_stdout, "\"custom-ok\"")
+
+        let exit_code: u8 = 99
+        let captured_out: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            exit_code = run_hook(db_path, "blood-bash-optimizer")
+            captured_out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert exit_code == 0
+        assert !captured_out.is_empty()
+
+        let doc = std.json.Doc.parse(captured_out)?
+        let root = doc.root()
+        let .Some(hso) = root.get("hookSpecificOutput") else { assert false; return }
+        let .Some(ev) = hso.get("hookEventName") else { assert false; return }
+        assert (ev.as_str() ?? "") == "PostToolUse"
+
+        let .Some(uto) = hso.get("updatedToolOutput") else { assert false; return }
+        // Unknown / original fields must be preserved verbatim.
+        let .Some(rci) = uto.get("returnCodeInterpretation") else { assert false; return }
+        assert (rci.as_str() ?? "") == "custom-ok"
+        let .Some(serr) = uto.get("stderr") else { assert false; return }
+        assert (serr.as_str() ?? "MISSING") == ""
+        let .Some(intr) = uto.get("interrupted") else { assert false; return }
+        assert !(intr.as_bool() ?? true)
+        let .Some(isimg) = uto.get("isImage") else { assert false; return }
+        assert !(isimg.as_bool() ?? true)
+        let .Some(noexp) = uto.get("noOutputExpected") else { assert false; return }
+        assert !(noexp.as_bool() ?? true)
+        // Must NOT invent extra fields like exit_code.
+        assert uto.get("exit_code").is_none()
+
+        let .Some(out_node) = uto.get("stdout") else { assert false; return }
+        let new_stdout = out_node.as_str() ?? ""
+        assert new_stdout.contains("[Full output archived")
+        assert new_stdout.contains("blood-bash-optimizer expand ")
+        assert new_stdout.len() < raw_stdout.len()
+
+        // Verify archive contains redacted raw stdout (not the secret!)
+        let entries = list_outputs(db_path, 5)?
+        assert entries.len() == 1
+        let archived_id = entries[0].id
+        assert new_stdout.contains(archived_id)
+        let .Some(loaded) = load_output(db_path, archived_id)? else { assert false; return }
+        let loaded_str = loaded.to_str()?
+        assert !loaded_str.contains(fake_sk)
+        assert loaded_str.contains("[REDACTED]")
+        assert loaded_str.contains("src/mod_0/app.txt:1:search_hit")
+    }
+}
+
+test "hook supports string tool_response fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-str")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let raw_stdout = make_hook_grep_stdout()
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("tool_name", "Bash")
+        w.key("tool_input")
+        w.begin_object()
+        w.field_str("command", "rg search_hit")
+        w.end_object()
+        w.field_str("tool_response", raw_stdout)
+        w.end_object()
+        let payload = std.json.Writer.finish(move w)
+
+        let out_txt: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            let code = run_hook(db_path, "bbo")
+            assert code == 0
+            out_txt = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert !out_txt.is_empty()
+        let doc = std.json.Doc.parse(out_txt)?
+        let .Some(hso) = doc.root().get("hookSpecificOutput") else { assert false; return }
+        let .Some(uto) = hso.get("updatedToolOutput") else { assert false; return }
+        let .Some(out_n) = uto.get("stdout") else { assert false; return }
+        assert (out_n.as_str() ?? "").contains("bbo expand ")
+        let .Some(serr_n) = uto.get("stderr") else { assert false; return }
+        assert (serr_n.as_str() ?? "X") == ""
+        let .Some(intr_n) = uto.get("interrupted") else { assert false; return }
+        assert !(intr_n.as_bool() ?? true)
+        let .Some(img_n) = uto.get("isImage") else { assert false; return }
+        assert !(img_n.as_bool() ?? true)
+    }
+}
+
+priv fn assert_hook_fails_open(db_path: str, input_bytes: [u8]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(input_bytes)
+        let code = run_hook(db_path, "blood-bash-optimizer")
+        assert code == 0
+        let out = std.sys.Stdio.Capture.stdout_bytes()
+        assert out.is_empty()
+    }
+}
+
+test "hook fails open on malformed, empty, invalid utf8, and skip payloads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-skip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        // Empty stdin
+        assert_hook_fails_open(db_path, "")
+        // Malformed JSON
+        assert_hook_fails_open(db_path, "{not valid json")
+        // Invalid UTF-8 bytes
+        let bad_utf8: [u8; 4] = [0xffu8, 0xfeu8, 0xfdu8, 0x80u8]
+        assert_hook_fails_open(db_path, bad_utf8)
+
+        let big = make_hook_grep_stdout()
+        // Non-Bash tool (Read)
+        let read_tool = "{\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":\"a\"},\"tool_response\":{\"stdout\":\"ok\"}}"
+        assert_hook_fails_open(db_path, read_tool)
+
+        // persistedOutputPath present
+        let rep_a = std.text.repeat("a", 250)
+        let persisted = "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"rg x\"},\"tool_response\":{\"stdout\":\"$rep_a\",\"persistedOutputPath\":\"/tmp/out.txt\"}}"
+        assert_hook_fails_open(db_path, persisted)
+
+        // interrupted: true
+        let w1 = std.json.Writer.new()
+        w1.begin_object()
+        w1.field_str("tool_name", "Bash")
+        w1.key("tool_input")
+        w1.begin_object()
+        w1.field_str("command", "rg search_hit")
+        w1.end_object()
+        w1.key("tool_response")
+        w1.begin_object()
+        w1.field_str("stdout", big)
+        w1.field_bool("interrupted", true)
+        w1.end_object()
+        w1.end_object()
+        assert_hook_fails_open(db_path, std.json.Writer.finish(move w1))
+
+        // non-zero exit_code
+        let w2 = std.json.Writer.new()
+        w2.begin_object()
+        w2.field_str("tool_name", "Bash")
+        w2.key("tool_input")
+        w2.begin_object()
+        w2.field_str("command", "rg search_hit")
+        w2.end_object()
+        w2.key("tool_response")
+        w2.begin_object()
+        w2.field_str("stdout", big)
+        w2.field_i64("exit_code", 2)
+        w2.end_object()
+        w2.end_object()
+        assert_hook_fails_open(db_path, std.json.Writer.finish(move w2))
+
+        // stderr containing error:
+        let w3 = std.json.Writer.new()
+        w3.begin_object()
+        w3.field_str("tool_name", "Bash")
+        w3.key("tool_input")
+        w3.begin_object()
+        w3.field_str("command", "rg search_hit")
+        w3.end_object()
+        w3.key("tool_response")
+        w3.begin_object()
+        w3.field_str("stdout", big)
+        w3.field_str("stderr", "error: something broke")
+        w3.end_object()
+        w3.end_object()
+        assert_hook_fails_open(db_path, std.json.Writer.finish(move w3))
+
+        // short output
+        assert_hook_fails_open(db_path, build_bash_payload("ls -la", "tiny\n", ""))
+
+        // self expand command
+        assert_hook_fails_open(db_path, build_bash_payload("blood-bash-optimizer expand abc123", big, ""))
+
+        // Nothing should have been archived!
+        assert count_outputs(db_path)? == 0
+    }
+}
+
+test "hook trims large output so preview plus footer stays within 2200 bytes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-large")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let b = std.bytes.Bytes.new()
+        for fi in 0..150u64 {
+            for li in 1..6u64 {
+                b.push_str("src/large_$fi/file.txt:$li:big_token line $li with extra UTF-8 café padding payload\n")
+            }
+        }
+        let raw_stdout = std.bytes.Bytes.into_str_lossy(move b)
+        assert raw_stdout.len() > LARGE_RAW_THRESHOLD
+        let payload = build_bash_payload("rg big_token", raw_stdout, "")
+
+        let captured_out: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_hook(db_path, "blood-bash-optimizer") == 0
+            captured_out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        let doc = std.json.Doc.parse(captured_out)?
+        let .Some(hso) = doc.root().get("hookSpecificOutput") else { assert false; return }
+        let .Some(uto) = hso.get("updatedToolOutput") else { assert false; return }
+        let .Some(out_n) = uto.get("stdout") else { assert false; return }
+        let new_stdout = out_n.as_str() ?? ""
+        assert !new_stdout.is_empty()
+        assert new_stdout.len() <= MAX_LARGE_COMBINED_BYTES
+        assert new_stdout.contains("[Full output archived")
+    }
+}
+
+test "hook redacts secrets in stored command before archiving" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-cmd-redact")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let fake_sk = "sk-synthCmdSecret0123456789ABCDEF"
+        let fake_url_pw = "synthUrlPass99"
+        let cmd = "API_KEY=$fake_sk curl -s https://alice:$fake_url_pw@example.com && rg search_hit"
+        let raw_stdout = make_hook_grep_stdout()
+        let payload = build_bash_payload(cmd, raw_stdout, "")
+
+        let captured_out: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_hook(db_path, "blood-bash-optimizer") == 0
+            captured_out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert !captured_out.is_empty()
+
+        let entries = list_outputs(db_path, 5)?
+        assert entries.len() == 1
+        let stored_cmd = entries[0].command
+        assert !stored_cmd.contains(fake_sk)
+        assert !stored_cmd.contains(fake_url_pw)
+        assert stored_cmd.contains("[REDACTED]")
+        assert stored_cmd.contains("rg search_hit")
+    }
+}
+
+test "hook writes no orphan archive row when late footer check fails open" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-no-orphan")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let raw_stdout = make_hook_grep_stdout()
+        let payload = build_bash_payload("rg search_hit", raw_stdout, "")
+        let huge_self_cmd = std.text.repeat("x", raw_stdout.len() + 1024)
+
+        let captured_out: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_hook(db_path, huge_self_cmd) == 0
+            captured_out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert captured_out.is_empty()
+
+        let exists = std.sys.Fs.exists(db_path) catch {
+            std.sys.IoError { .. } => false
+        }
+        assert !exists
+        assert list_outputs(db_path, 5)?.len() == 0
+    }
+}
+
+test "hook auto-prunes with policy and throttles subsequent runs" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-prune")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let old1 = store_output(db_path, "old-sess", "rg old1", "old archived payload one\n", 1000)?
+        assert archive_stats(db_path)?.last_prune_at == 0
+        assert load_output(db_path, old1.id)?.is_some()
+
+        let policy = PrunePolicy {
+            interval_secs: 3600
+            max_age_secs: 60
+            max_rows: 100
+        }
+        let payload1 = build_bash_payload("rg search_hit", make_hook_grep_stdout(), "")
+        let out1: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload1)
+            assert run_hook_with_policy(db_path, "blood-bash-optimizer", policy) == 0
+            out1 = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert !out1.is_empty()
+        assert load_output(db_path, old1.id)?.is_none()
+        let first_prune_at = archive_stats(db_path)?.last_prune_at
+        assert first_prune_at > 0
+
+        let old2 = store_output(db_path, "old-sess", "rg old2", "old archived payload two\n", 1001)?
+        let payload2 = build_bash_payload("rg search_hit", make_hook_grep_stdout(), "")
+        let out2: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload2)
+            assert run_hook_with_policy(db_path, "blood-bash-optimizer", policy) == 0
+            out2 = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert !out2.is_empty()
+        // Within 3600s interval, pruning must be throttled so old2 remains.
+        assert load_output(db_path, old2.id)?.is_some()
+        assert archive_stats(db_path)?.last_prune_at == first_prune_at
+    }
+}
+
+test "hook compresses kubectl get pods end-to-end and keeps CrashLoopBackOff row" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bbo-hook-k8s")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "archive.db")
+
+        let b = std.bytes.Bytes.new()
+        b.push_str("NAME                                READY   STATUS             RESTARTS   AGE\n")
+        for i in 0..32u64 {
+            b.push_str("web-frontend-7d9c-$i               1/1     Running            0          12d\n")
+        }
+        let crash_row = "worker-broken-9f2a-crash            0/1     CrashLoopBackOff   14         3h"
+        b.push_str("$crash_row\n")
+        for i in 32..38u64 {
+            b.push_str("web-frontend-7d9c-$i               1/1     Running            0          12d\n")
+        }
+        let raw_stdout = std.bytes.Bytes.into_str_lossy(move b)
+        let payload = build_bash_payload("kubectl get pods", raw_stdout, "")
+
+        let captured_out: str = ""
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(payload)
+            assert run_hook(db_path, "blood-bash-optimizer") == 0
+            captured_out = std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert !captured_out.is_empty()
+
+        let doc = std.json.Doc.parse(captured_out)?
+        let .Some(hso) = doc.root().get("hookSpecificOutput") else { assert false; return }
+        let .Some(ev) = hso.get("hookEventName") else { assert false; return }
+        assert (ev.as_str() ?? "") == "PostToolUse"
+        let .Some(uto) = hso.get("updatedToolOutput") else { assert false; return }
+        let .Some(out_n) = uto.get("stdout") else { assert false; return }
+        let new_stdout = out_n.as_str() ?? ""
+        assert new_stdout.contains(crash_row)
+        assert new_stdout.contains("[Full output archived")
+        assert new_stdout.contains(", list)")
+        assert new_stdout.len() < raw_stdout.len()
+
+        let entries = list_outputs(db_path, 5)?
+        assert entries.len() == 1
+        let .Some(loaded) = load_output(db_path, entries[0].id)? else { assert false; return }
+        let loaded_str = loaded.to_str()?
+        assert loaded_str.contains(crash_row)
+        assert loaded_str.contains("web-frontend-7d9c-0")
+    }
+}

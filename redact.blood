@@ -1,0 +1,667 @@
+namespace blood_bash_optimizer
+
+pub const REDACTED_MARKER: str = "[REDACTED]"
+priv const MAX_UNCLOSED_PEM_BYTES: u64 = 8192
+
+pub struct Redactor {
+    priv prefilter: Option<regex.Teddy>
+}
+
+pub fn Redactor.new() -> Redactor {
+    Redactor { prefilter: make_prefilter() }
+}
+
+pub fn Redactor.has_secret_prefix(r: Redactor, bytes: [u8]) -> bool {
+    match r.prefilter {
+        .Some(t) => regex.Teddy.is_match(t, bytes)
+        .None => true
+    }
+}
+
+priv fn make_prefilter() -> Option<regex.Teddy> {
+    let needles: Vec<str> = [
+        "AKIA",
+        "ASIA",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghs_",
+        "ghu_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "npm_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "AIza",
+        "ya29.",
+        "eyJ",
+        "-----BEGIN",
+        "Bearer ",
+        "Basic ",
+        "://",
+        "password",
+        "passwd",
+        "token",
+        "api_key",
+        "apikey",
+        "secret",
+        "client_secret",
+        "access_key",
+        "private_key",
+    ]
+    regex.Teddy.from_strs(needles, true)
+}
+
+pub fn has_secret_prefix(bytes: [u8]) -> bool {
+    match make_prefilter() {
+        .Some(t) => regex.Teddy.is_match(t, bytes)
+        .None => true
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_upper_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn is_token_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 45u8
+}
+
+priv fn is_b64url_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 45u8
+}
+
+priv fn is_bearer_token_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 45u8 || b == 46u8 || b == 126u8 || b == 43u8 || b == 47u8 || b == 61u8
+}
+
+priv fn is_basic_token_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 43u8 || b == 47u8 || b == 61u8 || b == 45u8
+}
+
+priv fn is_hws(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn is_val_stop(b: u8) -> bool {
+    is_ws(b)
+        || b == 34u8
+        || b == 39u8
+        || b == 44u8
+        || b == 59u8
+        || b == 38u8
+        || b == 41u8
+        || b == 125u8
+        || b == 93u8
+        || b == 60u8
+        || b == 62u8
+}
+
+priv fn matches_lit_at(d: [u8], at: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at > d.len() || d.len() - at < n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        if d[at + i] != lit.byte(i) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn matches_lit_ci_at(d: [u8], at: u64, lit: str) -> bool {
+    let n = lit.len()
+    if at > d.len() || d.len() - at < n {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break true }
+        if ascii_lower(d[at + i]) != ascii_lower(lit.byte(i)) { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn prev_is_word(d: [u8], at: u64) -> bool {
+    if at == 0 { false } else { is_word_byte(d[at - 1]) }
+}
+
+priv fn prev_is_ident_non_underscore(d: [u8], at: u64) -> bool {
+    if at == 0 {
+        return false
+    }
+    let b = d[at - 1]
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn count_token_from(d: [u8], from: u64, allow_dash: bool, allow_dot: bool) -> u64 {
+    let n = d.len()
+    loop (i: u64 = from) {
+        if i >= n { break i - from }
+        let b = d[i]
+        let ok = is_word_byte(b) || (allow_dash && b == 45u8) || (allow_dot && b == 46u8)
+        if !ok { break i - from }
+        continue(i + 1)
+    }
+}
+
+priv fn snap_utf8_floor(d: [u8], floor_min: u64, pos: u64) -> u64 {
+    let n = d.len()
+    if pos >= n {
+        return n
+    }
+    loop (p: u64 = pos) {
+        if p <= floor_min { break floor_min }
+        // Back up past UTF-8 continuation bytes (10xxxxxx).
+        if (d[p] & 0xC0u8) == 0x80u8 {
+            continue(p - 1)
+        }
+        break p
+    }
+}
+
+priv fn is_env_var_placeholder(d: [u8], start: u64, end: u64) -> bool {
+    if end <= start || end - start < 2 {
+        return false
+    }
+    if d[start] != 36u8 {
+        return false
+    }
+    let has_word = false
+    loop (i: u64 = start + 1) {
+        if i >= end { break has_word }
+        let b = d[i]
+        if is_word_byte(b) {
+            has_word = true
+            continue(i + 1)
+        }
+        if b == 123u8 || b == 125u8 {
+            continue(i + 1)
+        }
+        break false
+    }
+}
+
+/// If a PEM private key starts at `at`, returns the exclusive end offset to redact.
+/// Unclosed blocks stop at the first blank line or after MAX_UNCLOSED_PEM_BYTES.
+priv fn match_pem_private_key(d: [u8], at: u64) -> Option<u64> {
+    if !matches_lit_at(d, at, "-----BEGIN ") {
+        return .None
+    }
+    let n = d.len()
+    let line_end = std.bytes.find_byte(d, at, n, 10u8)
+    let hdr_len = line_end - at
+    if hdr_len > 100 {
+        return .None
+    }
+    let is_priv = std.bytes.find(d, at, line_end, "PRIVATE KEY") < line_end
+        || std.bytes.find(d, at, line_end, "PGP PRIVATE") < line_end
+    if !is_priv {
+        return .None
+    }
+    let end_pos = std.bytes.find(d, line_end, n, "-----END ")
+    if end_pos >= n {
+        let cap_end = if n - at > MAX_UNCLOSED_PEM_BYTES {
+            at + MAX_UNCLOSED_PEM_BYTES
+        } else {
+            n
+        }
+        if line_end >= cap_end {
+            return .Some(snap_utf8_floor(d, at, cap_end))
+        }
+        let scan_end = loop (p: u64 = line_end) {
+            if p >= cap_end { break cap_end }
+            if d[p] == 10u8 {
+                if p + 1 < cap_end && d[p + 1] == 10u8 {
+                    break p
+                }
+                if p + 2 < cap_end && d[p + 1] == 13u8 && d[p + 2] == 10u8 {
+                    break p
+                }
+            }
+            continue(p + 1)
+        }
+        return .Some(snap_utf8_floor(d, at, scan_end))
+    }
+    let end_line_end = std.bytes.find_byte(d, end_pos, n, 10u8)
+    .Some(end_line_end)
+}
+
+/// If a known prefix token starts at `at`, returns its exclusive end offset.
+priv fn match_prefixed_token(d: [u8], at: u64) -> Option<u64> {
+    if prev_is_word(d, at) {
+        return .None
+    }
+    let n = d.len()
+    // AWS access key IDs: AKIA/ASIA + 16 uppercase alphanumeric chars
+    if matches_lit_at(d, at, "AKIA") || matches_lit_at(d, at, "ASIA") {
+        if at + 20 <= n {
+            let ok = loop (j: u64 = 4) {
+                if j >= 20 { break true }
+                if !is_upper_alnum(d[at + j]) { break false }
+                continue(j + 1)
+            }
+            if ok && (at + 20 == n || !is_word_byte(d[at + 20])) {
+                return .Some(at + 20)
+            }
+        }
+        return .None
+    }
+    // OpenAI / Anthropic / generic sk- tokens
+    if matches_lit_at(d, at, "sk-") {
+        let tail = count_token_from(d, at + 3, true, false)
+        if tail >= 16 { return .Some(at + 3 + tail) }
+        return .None
+    }
+    // GitHub classic tokens
+    if matches_lit_at(d, at, "ghp_")
+        || matches_lit_at(d, at, "gho_")
+        || matches_lit_at(d, at, "ghs_")
+        || matches_lit_at(d, at, "ghu_")
+        || matches_lit_at(d, at, "ghr_") {
+        let tail = count_token_from(d, at + 4, false, false)
+        if tail >= 20 { return .Some(at + 4 + tail) }
+        return .None
+    }
+    // GitHub fine-grained PAT
+    if matches_lit_at(d, at, "github_pat_") {
+        let tail = count_token_from(d, at + 11, false, false)
+        if tail >= 20 { return .Some(at + 11 + tail) }
+        return .None
+    }
+    // GitLab PAT
+    if matches_lit_at(d, at, "glpat-") {
+        let tail = count_token_from(d, at + 6, true, false)
+        if tail >= 16 { return .Some(at + 6 + tail) }
+        return .None
+    }
+    // npm token
+    if matches_lit_at(d, at, "npm_") {
+        let tail = count_token_from(d, at + 4, false, false)
+        if tail >= 20 { return .Some(at + 4 + tail) }
+        return .None
+    }
+    // Slack tokens
+    if matches_lit_at(d, at, "xoxb-")
+        || matches_lit_at(d, at, "xoxp-")
+        || matches_lit_at(d, at, "xoxa-")
+        || matches_lit_at(d, at, "xoxr-")
+        || matches_lit_at(d, at, "xoxs-") {
+        let tail = count_token_from(d, at + 5, true, false)
+        if tail >= 16 { return .Some(at + 5 + tail) }
+        return .None
+    }
+    // Google API key
+    if matches_lit_at(d, at, "AIza") {
+        let tail = count_token_from(d, at + 4, true, false)
+        if tail >= 30 { return .Some(at + 4 + tail) }
+        return .None
+    }
+    // Google OAuth access token
+    if matches_lit_at(d, at, "ya29.") {
+        let tail = count_token_from(d, at + 5, true, true)
+        if tail >= 20 { return .Some(at + 5 + tail) }
+        return .None
+    }
+    // JWT (three base64url segments starting with eyJ)
+    if matches_lit_at(d, at, "eyJ") {
+        let s1 = count_token_from(d, at, true, false)
+        let dot1 = at + s1
+        if s1 >= 8 && dot1 < n && d[dot1] == 46u8 {
+            let s2 = count_token_from(d, dot1 + 1, true, false)
+            let dot2 = dot1 + 1 + s2
+            if s2 >= 8 && dot2 < n && d[dot2] == 46u8 {
+                let s3 = count_token_from(d, dot2 + 1, true, false)
+                if s3 >= 8 {
+                    return .Some(dot2 + 1 + s3)
+                }
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+/// If `Bearer <token>` starts at `at`, returns (token_start, token_end).
+priv fn match_bearer(d: [u8], at: u64) -> Option<(u64, u64)> {
+    if prev_is_word(d, at) || !matches_lit_ci_at(d, at, "Bearer ") {
+        return .None
+    }
+    let n = d.len()
+    let p = loop (i: u64 = at + 7) {
+        if i >= n { break i }
+        if is_hws(d[i]) { continue(i + 1) }
+        break i
+    }
+    let tok_end = loop (i: u64 = p) {
+        if i >= n { break i }
+        if is_bearer_token_byte(d[i]) { continue(i + 1) }
+        break i
+    }
+    if tok_end - p >= 12 {
+        .Some((p, tok_end))
+    } else {
+        .None
+    }
+}
+
+/// If `Basic <base64>` starts at `at`, returns (token_start, token_end).
+priv fn match_basic(d: [u8], at: u64) -> Option<(u64, u64)> {
+    if prev_is_word(d, at) || !matches_lit_ci_at(d, at, "Basic ") {
+        return .None
+    }
+    let n = d.len()
+    let p = loop (i: u64 = at + 6) {
+        if i >= n { break i }
+        if is_hws(d[i]) { continue(i + 1) }
+        break i
+    }
+    let tok_end = loop (i: u64 = p) {
+        if i >= n { break i }
+        if is_basic_token_byte(d[i]) { continue(i + 1) }
+        break i
+    }
+    if tok_end - p >= 12 {
+        .Some((p, tok_end))
+    } else {
+        .None
+    }
+}
+
+/// If `://user:pass@host` authority starts at `at` (pointing at `://`), returns (pass_start, pass_end).
+priv fn match_url_password(d: [u8], at: u64) -> Option<(u64, u64)> {
+    if !matches_lit_at(d, at, "://") {
+        return .None
+    }
+    let n = d.len()
+    let auth_start = at + 3
+    let colon_pos: u64 = n
+    let at_pos: u64 = n
+    let i: u64 = auth_start
+    while i < n {
+        let b = d[i]
+        if is_ws(b)
+            || b == 47u8
+            || b == 63u8
+            || b == 35u8
+            || b == 34u8
+            || b == 39u8
+            || b == 60u8
+            || b == 62u8
+            || b == 59u8
+            || b == 41u8
+            || b == 93u8 {
+            break
+        }
+        if b == 58u8 && colon_pos == n {
+            colon_pos = i
+        } else if b == 64u8 {
+            at_pos = i
+            break
+        }
+        i += 1
+    }
+    if colon_pos < at_pos && at_pos < n {
+        let pass_start = colon_pos + 1
+        let pass_end = at_pos
+        if pass_end > pass_start && !matches_lit_at(d, pass_start, REDACTED_MARKER) {
+            return .Some((pass_start, pass_end))
+        }
+    }
+    .None
+}
+
+priv fn match_kv_key_name_len(d: [u8], at: u64) -> u64 {
+    if matches_lit_ci_at(d, at, "client_secret") { return 13 }
+    if matches_lit_ci_at(d, at, "private_key") { return 11 }
+    if matches_lit_ci_at(d, at, "access_key") { return 10 }
+    if matches_lit_ci_at(d, at, "password") { return 8 }
+    if matches_lit_ci_at(d, at, "api_key") { return 7 }
+    if matches_lit_ci_at(d, at, "passwd") { return 6 }
+    if matches_lit_ci_at(d, at, "apikey") { return 6 }
+    if matches_lit_ci_at(d, at, "secret") { return 6 }
+    if matches_lit_ci_at(d, at, "token") { return 5 }
+    0
+}
+
+/// If a secret key=value or key: value (including quoted JSON/YAML keys) starts at `at`,
+/// returns (val_start, val_end).
+priv fn match_kv_secret(d: [u8], at: u64) -> Option<(u64, u64)> {
+    // Allow underscore prefix (e.g. OPENAI_API_KEY=, DB_PASSWORD=) but not mid-word (e.g. mytoken=)
+    if prev_is_ident_non_underscore(d, at) {
+        return .None
+    }
+    let klen = match_kv_key_name_len(d, at)
+    if klen == 0 {
+        return .None
+    }
+    let n = d.len()
+    let open_quote: u8 = if at > 0 && (d[at - 1] == 34u8 || d[at - 1] == 39u8) {
+        d[at - 1]
+    } else {
+        0u8
+    }
+    let after_key = at + klen
+    if after_key >= n {
+        return .None
+    }
+    let sep_pos = after_key
+    if open_quote != 0u8 {
+        if d[after_key] != open_quote {
+            return .None
+        }
+        sep_pos = after_key + 1
+        if sep_pos >= n {
+            return .None
+        }
+    }
+    let vstart: u64 = n
+    if open_quote == 0u8 && d[sep_pos] == 61u8 {
+        // key=value (no whitespace around `=`)
+        vstart = sep_pos + 1
+        if vstart >= n {
+            return .None
+        }
+        let first_eq = d[vstart]
+        if first_eq == 61u8 || is_ws(first_eq) {
+            return .None
+        }
+    } else {
+        // Colon-delimited key: value or "key": "value" (optional horizontal spaces around `:`)
+        let cpos = loop (p: u64 = sep_pos) {
+            if p >= n { break p }
+            if is_hws(d[p]) { continue(p + 1) }
+            break p
+        }
+        if cpos >= n || d[cpos] != 58u8 {
+            return .None
+        }
+        // Skip scope-resolution `::`
+        if cpos + 1 < n && d[cpos + 1] == 58u8 {
+            return .None
+        }
+        vstart = loop (p: u64 = cpos + 1) {
+            if p >= n { break p }
+            if is_hws(d[p]) { continue(p + 1) }
+            break p
+        }
+        if vstart >= n {
+            return .None
+        }
+    }
+    let first = d[vstart]
+    if is_ws(first) {
+        return .None
+    }
+    let quoted = first == 34u8 || first == 39u8
+    let content_start = if quoted { vstart + 1 } else { vstart }
+    if content_start >= n {
+        return .None
+    }
+    if matches_lit_at(d, content_start, REDACTED_MARKER) {
+        return .None
+    }
+    if !quoted && d[content_start] == 36u8 {
+        return .None
+    }
+    let vend = if quoted {
+        let q = first
+        loop (i: u64 = content_start) {
+            if i >= n { break i }
+            let b = d[i]
+            if b == 92u8 && i + 1 < n {
+                let nxt = d[i + 1]
+                if nxt == 92u8 || nxt == q {
+                    continue(i + 2)
+                }
+            }
+            if b == q || b == 10u8 || b == 13u8 { break i }
+            continue(i + 1)
+        }
+    } else {
+        loop (i: u64 = content_start) {
+            if i >= n { break i }
+            if is_val_stop(d[i]) { break i }
+            continue(i + 1)
+        }
+    }
+    if quoted && is_env_var_placeholder(d, content_start, vend) {
+        return .None
+    }
+    if vend > content_start && (quoted || vend - content_start >= 4) {
+        .Some((content_start, vend))
+    } else {
+        .None
+    }
+}
+
+/// Redacts common credential patterns in `input`, replacing secret values with `[REDACTED]`.
+/// Reuses the compiled Teddy SIMD prefilter across multiple calls.
+pub fn Redactor.redact(r: Redactor, input: str) -> str {
+    let n = input.len()
+    if n < 8 || !r.has_secret_prefix(input) {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let copy_from: u64 = 0
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        // 1. PEM private key block
+        if b == 45u8 {
+            match match_pem_private_key(input, i) {
+                .Some(end_pos) => {
+                    if i > copy_from { out.push_bytes(input[copy_from..i]) }
+                    out.push_str(REDACTED_MARKER)
+                    changed = true
+                    i = end_pos
+                    copy_from = end_pos
+                    continue
+                }
+                .None => {}
+            }
+        }
+        // 2. URL credential password
+        if b == 58u8 {
+            match match_url_password(input, i) {
+                .Some((pstart, pend)) => {
+                    if pstart > copy_from { out.push_bytes(input[copy_from..pstart]) }
+                    out.push_str(REDACTED_MARKER)
+                    changed = true
+                    i = pend
+                    copy_from = pend
+                    continue
+                }
+                .None => {}
+            }
+        }
+        // 3. Bearer / Basic auth token
+        if b == 66u8 || b == 98u8 {
+            match match_bearer(input, i) {
+                .Some((tstart, tend)) => {
+                    if tstart > copy_from { out.push_bytes(input[copy_from..tstart]) }
+                    out.push_str(REDACTED_MARKER)
+                    changed = true
+                    i = tend
+                    copy_from = tend
+                    continue
+                }
+                .None => {
+                    match match_basic(input, i) {
+                        .Some((tstart, tend)) => {
+                            if tstart > copy_from { out.push_bytes(input[copy_from..tstart]) }
+                            out.push_str(REDACTED_MARKER)
+                            changed = true
+                            i = tend
+                            copy_from = tend
+                            continue
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        // 4. Prefixed tokens (AKIA, sk-, ghp_, github_pat_, glpat-, npm_, xox*, AIza, ya29., eyJ)
+        if b == 65u8 || b == 115u8 || b == 103u8 || b == 110u8 || b == 120u8 || b == 121u8 || b == 101u8 {
+            match match_prefixed_token(input, i) {
+                .Some(end_pos) => {
+                    if i > copy_from { out.push_bytes(input[copy_from..i]) }
+                    out.push_str(REDACTED_MARKER)
+                    changed = true
+                    i = end_pos
+                    copy_from = end_pos
+                    continue
+                }
+                .None => {}
+            }
+        }
+        // 5. Key=value or key: value secret assignment (case-insensitive)
+        let lb = ascii_lower(b)
+        if lb == 112u8 || lb == 116u8 || lb == 97u8 || lb == 115u8 || lb == 99u8 {
+            match match_kv_secret(input, i) {
+                .Some((vstart, vend)) => {
+                    if vstart > copy_from { out.push_bytes(input[copy_from..vstart]) }
+                    out.push_str(REDACTED_MARKER)
+                    changed = true
+                    i = vend
+                    copy_from = vend
+                    continue
+                }
+                .None => {}
+            }
+        }
+        i += 1
+    }
+    if !changed {
+        return input.clone()
+    }
+    if copy_from < n {
+        out.push_bytes(input[copy_from..n])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Redacts common credential patterns in `input`, replacing secret values with `[REDACTED]`.
+/// Uses a Teddy SIMD multi-literal prefilter to skip clean inputs in a single fast pass.
+pub fn redact_secrets(input: str) -> str {
+    Redactor.new().redact(input)
+}

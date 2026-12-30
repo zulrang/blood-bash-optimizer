@@ -1,0 +1,622 @@
+namespace blood_bash_optimizer
+
+pub const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5000
+pub const MAX_DECOMPRESS_BYTES: u64 = 16 * 1024 * 1024
+pub const KEY_HEX_LEN: u64 = 16
+pub const DEFAULT_PRUNE_INTERVAL_SECS: i64 = 21_600
+pub const DEFAULT_MAX_AGE_SECS: i64 = 604_800
+pub const DEFAULT_MAX_ROWS: i64 = 2_000
+priv const PRUNE_MAX_ATTEMPTS: u64 = 10
+
+pub const SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS outputs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, created_at INTEGER NOT NULL, command TEXT NOT NULL, raw_bytes INTEGER NOT NULL, compressed_bytes INTEGER NOT NULL, body_zstd BLOB NOT NULL); CREATE INDEX IF NOT EXISTS idx_outputs_created ON outputs(created_at); CREATE INDEX IF NOT EXISTS idx_outputs_created_id ON outputs(created_at DESC, id DESC); CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);"
+
+@derive(Copy)
+pub struct PrunePolicy {
+    pub interval_secs: i64
+    pub max_age_secs: i64
+    pub max_rows: i64
+}
+
+pub fn default_prune_policy() -> PrunePolicy {
+    PrunePolicy {
+        interval_secs: DEFAULT_PRUNE_INTERVAL_SECS
+        max_age_secs: DEFAULT_MAX_AGE_SECS
+        max_rows: DEFAULT_MAX_ROWS
+    }
+}
+
+pub struct StoredOutput {
+    pub id: str
+    pub raw_bytes: u64
+    pub compressed_bytes: u64
+}
+
+pub enum ArchiveError {
+    Db { err: bsqlite.Error, msg: str }
+    Io { msg: str }
+    Decompress { msg: str }
+    MissingDb { msg: str }
+}
+
+pub fn archive_error_text(e: ArchiveError) -> str {
+    match e {
+        .Db { err: _, msg } => msg.clone()
+        .Io { msg } => msg.clone()
+        .Decompress { msg } => msg.clone()
+        .MissingDb { msg } => msg.clone()
+    }
+}
+
+pub fn is_busy_error(e: ArchiveError) -> bool {
+    match e {
+        .Db { err, msg: _ } => err is .Busy
+        .Io { msg: _ } => false
+        .Decompress { msg: _ } => false
+        .MissingDb { msg: _ } => false
+    }
+}
+
+pub fn compute_key(raw: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(raw)
+    let hex: str = std.enc.hex_32(digest)
+    hex[0..KEY_HEX_LEN].clone()
+}
+
+pub fn short_key(raw: [u8]) -> str {
+    compute_key(raw)
+}
+
+priv fn u64_to_i64_sat(v: u64) -> i64 {
+    let max_u64 = std.i64.MAX.to_u64()
+    if v > max_u64 { std.i64.MAX } else { v.to_i64() }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b > 0 && a < std.i64.MIN + b {
+        std.i64.MIN
+    } else if b < 0 && a > std.i64.MAX + b {
+        std.i64.MAX
+    } else {
+        a - b
+    }
+}
+
+priv fn has_interval_elapsed(now_secs: i64, last_ts: i64, interval_secs: i64) -> bool {
+    if interval_secs <= 0 || now_secs <= last_ts {
+        return false
+    }
+    if last_ts >= 0 {
+        return (now_secs - last_ts) >= interval_secs
+    }
+    if now_secs >= 0 {
+        // interval_secs > 0 and last_ts < 0, so interval_secs + last_ts cannot overflow.
+        return now_secs >= interval_secs + last_ts
+    }
+    // Both negative and now_secs > last_ts, so difference fits in i64.
+    (now_secs - last_ts) >= interval_secs
+}
+
+priv fn read_last_prune_at_opt(mut db: bsqlite.Database) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("SELECT v FROM meta WHERE k = 'last_prune_at'")?
+    if rs.is_empty() {
+        return .None
+    }
+    let .Some(cell) = rs.cell(0, 0) else { return .None }
+    match cell.as_str() {
+        .Some(s) => {
+            let parsed = std.num.parse_i64(s) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            .Some(parsed)
+        }
+        .None => cell.as_i64()
+    }
+}
+
+priv fn set_last_prune_at_in_tx(
+    mut tx_db: bsqlite.Database,
+    now_secs: i64,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ts_str = "$now_secs"
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(ts_str)]
+    let _ = tx_db.exec_params(
+        "INSERT OR REPLACE INTO meta (k, v) VALUES ('last_prune_at', ?)",
+        params.view_of(),
+    )?
+}
+
+priv fn delete_old_rows_in_tx(
+    mut tx_db: bsqlite.Database,
+    max_age_secs: i64,
+    max_rows: i64,
+    now_secs: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let deleted: i64 = 0
+    if max_age_secs > 0 {
+        let cutoff = sat_sub_i64(now_secs, max_age_secs)
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(cutoff)]
+        let c = tx_db.exec_params("DELETE FROM outputs WHERE created_at < ?", params.view_of())?
+        deleted = sat_add_i64(deleted, c)
+    }
+
+    if max_rows >= 0 {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(max_rows)]
+        let c = tx_db.exec_params(
+            "DELETE FROM outputs WHERE id NOT IN (SELECT id FROM outputs ORDER BY created_at DESC, id DESC LIMIT ?)",
+            params.view_of(),
+        )?
+        deleted = sat_add_i64(deleted, c)
+    }
+    deleted
+}
+
+/// Runs a throttled auto-prune on an already-open writable database.
+/// Fails open on any error, returning the number of deleted rows (or `0`).
+pub fn maybe_auto_prune_on_db(
+    mut db: bsqlite.Database,
+    policy: PrunePolicy,
+    now_secs: i64,
+) -> i64 needs { std.sys.Fs } {
+    if policy.interval_secs <= 0 {
+        return 0
+    }
+    let res: Result<i64, bsqlite.Error> = try {
+        match read_last_prune_at_opt(mut db)? {
+            .Some(last_ts) => {
+                if !has_interval_elapsed(now_secs, last_ts, policy.interval_secs) {
+                    return 0
+                }
+            }
+            .None => {}
+        }
+        let deleted = bsqlite.Database.transaction_immediate(mut db) { tx_db =>
+            match read_last_prune_at_opt(mut tx_db)? {
+                .Some(last_ts) => {
+                    if !has_interval_elapsed(now_secs, last_ts, policy.interval_secs) {
+                        return 0
+                    }
+                }
+                .None => {}
+            }
+            set_last_prune_at_in_tx(mut tx_db, now_secs)?
+            delete_old_rows_in_tx(mut tx_db, policy.max_age_secs, policy.max_rows, now_secs)?
+        }?
+        .Ok(deleted)
+    } catch {
+        e => .Err(e)
+    }
+    match res {
+        .Ok(deleted) => deleted
+        .Err(_) => 0
+    }
+}
+
+pub fn unix_now_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000
+}
+
+pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { ArchiveError } {
+    if dir.is_empty() || dir == "." {
+        return
+    }
+    let exists = std.sys.Fs.exists(dir) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail .Io { msg: "failed to create archive directory: $dir" }
+        }
+        // Create_dir_mode only sets mode on a new leaf; ensure final mode via open+set_file_mode below too.
+    }
+    // Best-effort tighten directory permissions to 0o700.
+    let fd_res = try {
+        std.sys.Fs.open(dir, .Read)?
+    } catch {
+        std.sys.IoError { .. } => fail .Io { msg: "failed to open archive directory: $dir" }
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move fd_res)
+    }
+    std.sys.set_file_mode(fd_res, 0o700) catch {
+        std.sys.IoError { .. } => fail .Io { msg: "failed to chmod 0700 archive directory: $dir" }
+    }
+}
+
+pub fn ensure_private_file(path: str) needs { std.sys.Fs } fails { ArchiveError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        std.sys.IoError { .. } => fail .Io { msg: "failed to open/create db file: $path" }
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    std.sys.set_file_mode(fd, 0o600) catch {
+        std.sys.IoError { .. } => fail .Io { msg: "failed to chmod 0600 db file: $path" }
+    }
+}
+
+priv fn ensure_parent_private(db_path: str) needs { std.sys.Fs } fails { ArchiveError } {
+    match (try std.path.parent(db_path)) {
+        .Ok(parent) => {
+            if !parent.is_empty() && parent != "." {
+                ensure_private_dir(parent)?
+            }
+        }
+        .Err(NotFound { .. }) => return
+    }
+}
+
+priv fn map_db_err(e: bsqlite.Error) -> ArchiveError {
+    .Db { err: e, msg: bsqlite.error_text(e) }
+}
+
+pub fn open_db(db_path: str, busy_timeout_ms: i64) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { ArchiveError } {
+    ensure_parent_private(db_path)?
+    ensure_private_file(db_path)?
+
+    let db: bsqlite.Database = bsqlite.Database.open_rw(db_path) catch {
+        e => fail map_db_err(e)
+    }
+    errdefer bsqlite.Database.close(move db)
+
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(busy_timeout_ms))
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") catch {
+        e => fail map_db_err(e)
+    }
+    let _ = db.exec(SCHEMA_SQL) catch {
+        e => fail map_db_err(e)
+    }
+    // Re-tighten db file mode in case open_rw recreated/replaced it.
+    ensure_private_file(db_path)?
+    db
+}
+
+pub fn store_output_on_db(
+    mut db: bsqlite.Database,
+    session_id: str,
+    command: str,
+    raw: [u8],
+    created_at: i64,
+    use_immediate_tx: bool,
+) -> StoredOutput needs { std.sys.Fs } fails { ArchiveError } {
+    let id = short_key(raw)
+    let compressed: Vec<u8> = std.compress.zstd.compress(raw)
+    let raw_len = raw.len()
+    let comp_len = compressed.len()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(session_id),
+        bsqlite.OwnedVal.Int(created_at),
+        bsqlite.OwnedVal.text(command),
+        bsqlite.OwnedVal.Int(raw_len.to_i64()),
+        bsqlite.OwnedVal.Int(comp_len.to_i64()),
+        bsqlite.OwnedVal.blob(compressed.view_of()),
+    ]
+    let sql = "INSERT OR REPLACE INTO outputs (id, session_id, created_at, command, raw_bytes, compressed_bytes, body_zstd) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    if use_immediate_tx {
+        let _ = bsqlite.Database.transaction_immediate(mut db) { tx_db =>
+            let _ = tx_db.exec_params(sql, params.view_of())?
+            ()
+        } catch {
+            e => fail map_db_err(e)
+        }
+    } else {
+        let _ = db.exec_params(sql, params.view_of()) catch {
+            e => fail map_db_err(e)
+        }
+    }
+    StoredOutput {
+        id: id
+        raw_bytes: raw_len
+        compressed_bytes: comp_len
+    }
+}
+
+pub fn store_output(
+    db_path: str,
+    session_id: str,
+    command: str,
+    raw: [u8],
+    created_at: i64,
+) -> StoredOutput needs { std.sys.Fs, std.sys.Clock } fails { ArchiveError } {
+    let db = open_db(db_path, DEFAULT_BUSY_TIMEOUT_MS)?
+    defer bsqlite.Database.close(move db)
+    store_output_on_db(mut db, session_id, command, raw, created_at, false)?
+}
+
+pub fn store_output_with_retry_and_prune(
+    db_path: str,
+    session_id: str,
+    command: str,
+    raw: [u8],
+    created_at: i64,
+    use_immediate_tx: bool,
+    max_attempts: u64,
+    policy: PrunePolicy,
+    mut out_retries: u64,
+) -> StoredOutput needs { std.sys.Fs, std.sys.Clock } fails { ArchiveError } {
+    let id = compute_key(raw)
+    let compressed: Vec<u8> = std.compress.zstd.compress(raw)
+    let raw_len = raw.len()
+    let comp_len = compressed.len()
+    let sql = "INSERT OR REPLACE INTO outputs (id, session_id, created_at, command, raw_bytes, compressed_bytes, body_zstd) VALUES (?, ?, ?, ?, ?, ?, ?)"
+
+    loop (attempt: u64 = 0) {
+        let step_res: Result<u64, ArchiveError> = try {
+            let db = open_db(db_path, DEFAULT_BUSY_TIMEOUT_MS)?
+            defer bsqlite.Database.close(move db)
+            let params: Vec<bsqlite.OwnedVal> = [
+                bsqlite.OwnedVal.text(id),
+                bsqlite.OwnedVal.text(session_id),
+                bsqlite.OwnedVal.Int(created_at),
+                bsqlite.OwnedVal.text(command),
+                bsqlite.OwnedVal.Int(u64_to_i64_sat(raw_len)),
+                bsqlite.OwnedVal.Int(u64_to_i64_sat(comp_len)),
+                bsqlite.OwnedVal.blob(compressed.view_of()),
+            ]
+            if use_immediate_tx {
+                let _ = bsqlite.Database.transaction_immediate(mut db) { tx_db =>
+                    let _ = tx_db.exec_params(sql, params.view_of())?
+                    ()
+                } catch {
+                    e => fail map_db_err(e)
+                }
+            } else {
+                let _ = db.exec_params(sql, params.view_of()) catch {
+                    e => fail map_db_err(e)
+                }
+            }
+            if policy.interval_secs > 0 {
+                let _ = maybe_auto_prune_on_db(mut db, policy, created_at)
+            }
+            .Ok(1)
+        } catch {
+            e => .Err(e)
+        }
+        match step_res {
+            .Ok(_) => {
+                return StoredOutput {
+                    id: id
+                    raw_bytes: raw_len
+                    compressed_bytes: comp_len
+                }
+            }
+            .Err(e) => {
+                let has_more = attempt < max_attempts && (max_attempts - attempt) > 1
+                if is_busy_error(e) && has_more {
+                    out_retries = if out_retries < std.u64.MAX { out_retries + 1 } else { out_retries }
+                    let backoff_ms: i64 = (5 + (u64_to_i64_sat(attempt) * 10))
+                    let capped_ms = if backoff_ms > 200 { 200 } else { backoff_ms }
+                    std.time.sleep(std.time.millis(capped_ms))
+                    continue(attempt + 1)
+                }
+                fail e
+            }
+        }
+    }
+}
+
+pub fn store_output_with_retry(
+    db_path: str,
+    session_id: str,
+    command: str,
+    raw: [u8],
+    created_at: i64,
+    use_immediate_tx: bool,
+    max_attempts: u64,
+    mut out_retries: u64,
+) -> StoredOutput needs { std.sys.Fs, std.sys.Clock } fails { ArchiveError } {
+    let disabled = PrunePolicy { interval_secs: 0, max_age_secs: 0, max_rows: -1 }
+    store_output_with_retry_and_prune(
+        db_path,
+        session_id,
+        command,
+        raw,
+        created_at,
+        use_immediate_tx,
+        max_attempts,
+        disabled,
+        mut out_retries,
+    )?
+}
+
+pub fn load_output(db_path: str, id: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { ArchiveError } {
+    let exists = std.sys.Fs.exists(db_path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return .None
+    }
+    let db: bsqlite.Database = bsqlite.Database.open(db_path) catch {
+        e => fail map_db_err(e)
+    }
+    defer bsqlite.Database.close(move db)
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(id)]
+    let rs: bsqlite.RowSet = db.query_params("SELECT body_zstd FROM outputs WHERE id = ?", params.view_of()) catch {
+        e => fail map_db_err(e)
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    let cell_opt = rs.cell(0, 0)
+    let .Some(cell) = cell_opt else { return .None }
+    let .Some(blob) = cell.as_blob() else { return .None }
+
+    let decompressed: Vec<u8> = std.compress.zstd.decompress(blob, MAX_DECOMPRESS_BYTES) catch {
+        e => fail .Decompress { msg: "zstd decompress failed" }
+    }
+    .Some(std.bytes.Bytes.from_vec(move decompressed))
+}
+
+pub fn count_outputs(db_path: str) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ArchiveError } {
+    let db = open_db(db_path, DEFAULT_BUSY_TIMEOUT_MS)?
+    defer bsqlite.Database.close(move db)
+    let rs = db.query("SELECT count(*) FROM outputs") catch {
+        e => fail map_db_err(e)
+    }
+    let .Some(cell) = rs.cell(0, 0) else { return 0 }
+    cell.as_i64() ?? 0
+}
+
+pub struct OutputEntry {
+    pub id: str
+    pub session_id: str
+    pub created_at: i64
+    pub command: str
+    pub raw_bytes: i64
+    pub compressed_bytes: i64
+}
+
+@derive(Copy)
+pub struct ArchiveStats {
+    pub count: i64
+    pub total_raw_bytes: i64
+    pub total_compressed_bytes: i64
+    pub db_bytes: i64
+    pub last_prune_at: i64
+}
+
+pub fn list_outputs(db_path: str, limit: i64) -> Vec<OutputEntry> needs { std.sys.Fs } fails { ArchiveError } {
+    let out: Vec<OutputEntry> = []
+    if limit <= 0 {
+        return out
+    }
+    let exists = std.sys.Fs.exists(db_path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return out
+    }
+    let db: bsqlite.Database = bsqlite.Database.open(db_path) catch {
+        e => fail map_db_err(e)
+    }
+    defer bsqlite.Database.close(move db)
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(limit)]
+    let rs: bsqlite.RowSet = db.query_params(
+        "SELECT id, session_id, created_at, command, raw_bytes, compressed_bytes FROM outputs ORDER BY created_at DESC, id DESC LIMIT ?",
+        params.view_of(),
+    ) catch {
+        e => fail map_db_err(e)
+    }
+    for row in 0..rs.len() {
+        let id = match rs.cell(row, 0) { .Some(c) => c.as_str() ?? "", .None => "" }
+        let sess = match rs.cell(row, 1) { .Some(c) => c.as_str() ?? "", .None => "" }
+        let created = match rs.cell(row, 2) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+        let cmd = match rs.cell(row, 3) { .Some(c) => c.as_str() ?? "", .None => "" }
+        let raw_b = match rs.cell(row, 4) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+        let comp_b = match rs.cell(row, 5) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+        out.push(OutputEntry {
+            id: id
+            session_id: sess
+            created_at: created
+            command: cmd
+            raw_bytes: raw_b
+            compressed_bytes: comp_b
+        })
+    }
+    out
+}
+
+pub fn archive_stats(db_path: str) -> ArchiveStats needs { std.sys.Fs } fails { ArchiveError } {
+    let exists = std.sys.Fs.exists(db_path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return ArchiveStats {
+            count: 0
+            total_raw_bytes: 0
+            total_compressed_bytes: 0
+            db_bytes: 0
+            last_prune_at: 0
+        }
+    }
+    let db_bytes: i64 = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(db_path))) {
+        .Ok(st) => u64_to_i64_sat(st.len)
+        .Err(std.sys.IoError { .. }) => 0
+    }
+    let db: bsqlite.Database = bsqlite.Database.open(db_path) catch {
+        e => fail map_db_err(e)
+    }
+    defer bsqlite.Database.close(move db)
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+
+    let rs: bsqlite.RowSet = db.query(
+        "SELECT count(*), coalesce(sum(raw_bytes), 0), coalesce(sum(compressed_bytes), 0) FROM outputs",
+    ) catch {
+        e => fail map_db_err(e)
+    }
+    let cnt = match rs.cell(0, 0) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+    let raw_sum = match rs.cell(0, 1) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+    let comp_sum = match rs.cell(0, 2) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+    let last_prune_at = match (try read_last_prune_at_opt(mut db)) {
+        .Ok(opt) => opt ?? 0
+        .Err(bsqlite.Error.Sql { .. }) => 0
+        .Err(e) => fail map_db_err(e)
+    }
+    ArchiveStats {
+        count: cnt
+        total_raw_bytes: raw_sum
+        total_compressed_bytes: comp_sum
+        db_bytes: db_bytes
+        last_prune_at: last_prune_at
+    }
+}
+
+pub fn prune_old(
+    db_path: str,
+    max_age_secs: i64,
+    max_rows: i64,
+    now_secs: i64,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { ArchiveError } {
+    let exists = std.sys.Fs.exists(db_path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return 0
+    }
+
+    loop (attempt: u64 = 0) {
+        let step_res: Result<i64, ArchiveError> = try {
+            let db = open_db(db_path, DEFAULT_BUSY_TIMEOUT_MS)?
+            defer bsqlite.Database.close(move db)
+            let deleted = bsqlite.Database.transaction_immediate(mut db) { tx_db =>
+                let d = delete_old_rows_in_tx(mut tx_db, max_age_secs, max_rows, now_secs)?
+                set_last_prune_at_in_tx(mut tx_db, now_secs)?
+                d
+            } catch {
+                e => fail map_db_err(e)
+            }
+            .Ok(deleted)
+        } catch {
+            e => .Err(e)
+        }
+        match step_res {
+            .Ok(deleted) => return deleted
+            .Err(e) => {
+                let has_more = attempt < PRUNE_MAX_ATTEMPTS && (PRUNE_MAX_ATTEMPTS - attempt) > 1
+                if is_busy_error(e) && has_more {
+                    let backoff_ms: i64 = (5 + (u64_to_i64_sat(attempt) * 10))
+                    let capped_ms = if backoff_ms > 200 { 200 } else { backoff_ms }
+                    std.time.sleep(std.time.millis(capped_ms))
+                    continue(attempt + 1)
+                }
+                fail e
+            }
+        }
+    }
+}

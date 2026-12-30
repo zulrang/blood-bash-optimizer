@@ -1,0 +1,15 @@
+.blood/
+_local/
+*.db
+*.db-wal
+*.db-shm
+blood-bash-optimizer
+/blood_bash_optimizer
+tmp/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

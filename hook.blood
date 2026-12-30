@@ -1,0 +1,274 @@
+namespace blood_bash_optimizer
+
+pub const MAX_STDIN_BYTES: u64 = 5_242_880 + 262_144
+pub const DEFAULT_SELF_CMD: str = "blood-bash-optimizer"
+
+pub fn default_db_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BBO_DB_PATH") {
+        .Some(p) => {
+            if !p.is_empty() { return p }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(xdg) => {
+            if !xdg.is_empty() {
+                return std.path.join(xdg, "blood-bash-optimizer/archive.db")
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if !home.is_empty() {
+                return std.path.join(home, ".local/state/blood-bash-optimizer/archive.db")
+            }
+        }
+        .None => {}
+    }
+    ".blood-bash-optimizer-archive.db"
+}
+
+priv fn node_is_true(parent: std.json.DocNode, key: str) -> bool {
+    match parent.get(key) {
+        .Some(n) => n.as_bool() ?? false
+        .None => false
+    }
+}
+
+priv fn node_str(parent: std.json.DocNode, key: str) -> str {
+    match parent.get(key) {
+        .Some(n) => n.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn node_has_nonzero_int(parent: std.json.DocNode, key: str) -> bool {
+    match parent.get(key) {
+        .Some(n) => {
+            match n.as_i64() {
+                .Some(v) => v != 0
+                .None => false
+            }
+        }
+        .None => false
+    }
+}
+
+priv fn make_footer(raw_len: u64, comp_len: u64, handler: str, self_cmd: str, id: str) -> str {
+    "\n\n[Full output archived ($raw_len -> $comp_len bytes, $handler) — read without re-running via: $self_cmd expand $id]"
+}
+
+priv fn build_hook_output_obj(
+    resp_node: std.json.DocNode,
+    new_stdout: str,
+) -> Option<std.bytes.Bytes> {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hookSpecificOutput")
+    w.begin_object()
+    w.field_str("hookEventName", "PostToolUse")
+    w.key("updatedToolOutput")
+    w.begin_object()
+
+    let wrote_stdout = false
+    let it = resp_node.fields()
+    loop {
+        let .Some(f) = it.next(resp_node) else { break }
+        if f.key_eq("stdout") {
+            w.field_str("stdout", new_stdout)
+            wrote_stdout = true
+        } else {
+            let k = f.key_str()
+            let raw_val = f.value.encode()
+            let ok = try {
+                w.field_raw(k, raw_val)?
+                true
+            } catch {
+                std.json.Bad { .. } => false
+            }
+            if !ok {
+                return .None
+            }
+        }
+    }
+    if !wrote_stdout {
+        w.field_str("stdout", new_stdout)
+    }
+
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    .Some(std.json.Writer.finish_bytes(move w))
+}
+
+priv fn build_hook_output_str(new_stdout: str) -> std.bytes.Bytes {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("hookSpecificOutput")
+    w.begin_object()
+    w.field_str("hookEventName", "PostToolUse")
+    w.key("updatedToolOutput")
+    w.begin_object()
+    w.field_str("stdout", new_stdout)
+    w.field_str("stderr", "")
+    w.field_bool("interrupted", false)
+    w.field_bool("isImage", false)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    std.json.Writer.finish_bytes(move w)
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Runs the PostToolUse Bash compressor hook using the provided auto-prune policy.
+/// Always fails open (returns 0 with empty stdout on any parse/skip/archive error).
+pub fn run_hook_with_policy(
+    db_path: str,
+    self_cmd: str,
+    policy: PrunePolicy,
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let raw_in = std.sys.Stdio.read_all_bytes(MAX_STDIN_BYTES) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    if raw_in.is_empty() {
+        return 0
+    }
+
+    let doc = std.json.Doc.parse_bytes(raw_in.view_of()) catch {
+        std.json.Bad { .. } => return 0
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return 0
+    }
+
+    // Validate tool_name == "Bash"
+    let tool_name = node_str(root, "tool_name")
+    if tool_name != "Bash" {
+        return 0
+    }
+
+    // Top-level error skip
+    if node_is_true(root, "is_error") {
+        return 0
+    }
+
+    let .Some(resp_node) = root.get("tool_response") else { return 0 }
+    let resp_is_obj = resp_node.is_object()
+    let raw_stdout: str = ""
+    if resp_is_obj {
+        if node_is_true(resp_node, "interrupted")
+            || node_is_true(resp_node, "isImage")
+            || node_is_true(resp_node, "is_error")
+            || node_is_true(resp_node, "isError") {
+            return 0
+        }
+        let persisted = node_str(resp_node, "persistedOutputPath")
+        if !persisted.is_empty() {
+            return 0
+        }
+        if node_has_nonzero_int(resp_node, "exit_code")
+            || node_has_nonzero_int(resp_node, "exitCode")
+            || node_has_nonzero_int(resp_node, "returncode") {
+            return 0
+        }
+        let stderr_txt = node_str(resp_node, "stderr")
+        if !stderr_txt.is_empty() && text_has_error_marker(stderr_txt) {
+            return 0
+        }
+        let .Some(stdout_node) = resp_node.get("stdout") else { return 0 }
+        let .Some(s) = stdout_node.as_str() else { return 0 }
+        raw_stdout = s
+    } else if resp_node.is_str() {
+        let .Some(s) = resp_node.as_str() else { return 0 }
+        raw_stdout = s
+    } else {
+        return 0
+    }
+
+    let command = match root.get("tool_input") {
+        .Some(inp) => if inp.is_object() { node_str(inp, "command") } else { "" }
+        .None => ""
+    }
+    let session_id = node_str(root, "session_id")
+    let _tool_use_id = node_str(root, "tool_use_id")
+
+    let comp = compress_output(command, raw_stdout)
+    if !comp.compressed {
+        return 0
+    }
+
+    // Redact secrets once before computing the archive key or persisting to SQLite.
+    let redacted_raw: str = ""
+    let redacted_cmd: str = ""
+    if command.is_empty() {
+        redacted_raw = redact_secrets(raw_stdout)
+    } else {
+        let redactor = Redactor.new()
+        redacted_raw = redactor.redact(raw_stdout)
+        redacted_cmd = redactor.redact(command)
+    }
+    let key = compute_key(redacted_raw)
+
+    let raw_len = raw_stdout.len()
+    let preview = comp.output
+    let footer = make_footer(raw_len, preview.len(), comp.handler, self_cmd, key)
+
+    // Ensure large outputs stay strictly <= MAX_LARGE_COMBINED_BYTES (2,200 bytes) including footer.
+    if raw_len > LARGE_RAW_THRESHOLD && sat_add_u64(preview.len(), footer.len()) > MAX_LARGE_COMBINED_BYTES {
+        if MAX_LARGE_COMBINED_BYTES <= sat_add_u64(footer.len(), 32) {
+            return 0
+        }
+        let budget = MAX_LARGE_COMBINED_BYTES - footer.len() - 16
+        preview = trim_preview_to_budget(preview, budget, raw_len)
+        footer = make_footer(raw_len, preview.len(), comp.handler, self_cmd, key)
+    }
+
+    // Never replace output (or create an orphan archive row) if compressed + footer is not strictly smaller than raw.
+    if sat_add_u64(preview.len(), footer.len()) >= raw_len {
+        return 0
+    }
+
+    let new_stdout = "$preview$footer"
+    let out_bytes = if resp_is_obj {
+        match build_hook_output_obj(resp_node, new_stdout) {
+            .Some(b) => b
+            .None => return 0
+        }
+    } else {
+        build_hook_output_str(new_stdout)
+    }
+
+    let retries: u64 = 0
+    let _stored = store_output_with_retry_and_prune(
+        db_path,
+        session_id,
+        redacted_cmd,
+        redacted_raw,
+        unix_now_secs(),
+        true,
+        20,
+        policy,
+        mut retries,
+    ) catch {
+        ArchiveError.Db { .. }
+        | ArchiveError.Io { .. }
+        | ArchiveError.Decompress { .. }
+        | ArchiveError.MissingDb { .. } => return 0
+    }
+
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out_bytes.view_of()) catch {
+        std.sys.IoError { .. } => return 0
+    }
+    0
+}
+
+/// Runs the PostToolUse Bash compressor hook with the default auto-prune policy.
+/// Always fails open (returns 0 with empty stdout on any parse/skip/archive error).
+pub fn run_hook(db_path: str, self_cmd: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    run_hook_with_policy(db_path, self_cmd, default_prune_policy())
+}

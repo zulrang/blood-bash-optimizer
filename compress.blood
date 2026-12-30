@@ -1,0 +1,2700 @@
+namespace blood_bash_optimizer
+
+pub const MIN_COMPRESS_BYTES: u64 = 200
+pub const MAX_COMPRESS_BYTES: u64 = 5 * 1024 * 1024
+pub const LARGE_RAW_THRESHOLD: u64 = 30_000
+pub const MAX_LARGE_COMBINED_BYTES: u64 = 2_200
+pub const MAX_LARGE_PREVIEW_BYTES: u64 = 1_900
+
+pub struct CompressResult {
+    pub compressed: bool
+    pub handler: str
+    pub output: str
+}
+
+priv struct StageInfo {
+    tokens: Vec<str>
+    cmd_word: str
+    raw_text: str
+}
+
+priv struct CommandContext {
+    final_stage: StageInfo
+    producer_stage: StageInfo
+    is_piped: bool
+}
+
+priv fn passthrough(raw: str) -> CompressResult {
+    CompressResult {
+        compressed: false
+        handler: ""
+        output: raw.clone()
+    }
+}
+
+priv fn new_str_vec_map() -> std.SecureMap<str, Vec<str>> needs { std.sys.Random } {
+    std.SecureMap.new<str, Vec<str>>() catch {
+        std.sys.IoError { .. } => {
+            let k: [u8; 16] = [
+                0x62u8, 0x62u8, 0x6fu8, 0x2du8,
+                0x6du8, 0x61u8, 0x70u8, 0x2du8,
+                0x6bu8, 0x65u8, 0x79u8, 0x2du8,
+                0x30u8, 0x30u8, 0x30u8, 0x31u8,
+            ]
+            std.SecureMap.with_key<str, Vec<str>>(std.crypto.SipKey.from_bytes(k))
+        }
+    }
+}
+
+priv fn new_str_u64_map() -> std.SecureMap<str, u64> needs { std.sys.Random } {
+    std.SecureMap.new<str, u64>() catch {
+        std.sys.IoError { .. } => {
+            let k: [u8; 16] = [
+                0x62u8, 0x62u8, 0x6fu8, 0x2du8,
+                0x63u8, 0x6eu8, 0x74u8, 0x2du8,
+                0x6bu8, 0x65u8, 0x79u8, 0x2du8,
+                0x30u8, 0x30u8, 0x30u8, 0x32u8,
+            ]
+            std.SecureMap.with_key<str, u64>(std.crypto.SipKey.from_bytes(k))
+        }
+    }
+}
+
+priv fn split_lines_owned(raw: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let s: view str = raw[start..end]
+        lines.push(s.to_owned())
+    }
+    lines
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn starts_with_at(s: str, pos: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    let slen = s.len()
+    if pos > slen || plen > slen - pos {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= plen { break true }
+        if s.byte(pos + i) != prefix.byte(i) {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let n = s.len()
+    let end = if b > n { n } else { b }
+    let start = if a > end { end } else { a }
+    let sc = std.text.floor_char_boundary(s, start)
+    let ec = std.text.floor_char_boundary(s, end)
+    if sc >= ec {
+        return ""
+    }
+    let v: view str = s[sc..ec]
+    v.to_owned()
+}
+
+priv fn next_char_end(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n {
+        return n
+    }
+    let b = s.byte(pos)
+    let step: u64 = if b < 128u8 {
+        1u64
+    } else if (b & 0xe0u8) == 0xc0u8 {
+        2u64
+    } else if (b & 0xf0u8) == 0xe0u8 {
+        3u64
+    } else if (b & 0xf8u8) == 0xf0u8 {
+        4u64
+    } else {
+        1u64
+    }
+    if step > n - pos { n } else { pos + step }
+}
+
+priv fn path_basename(p: str) -> str {
+    let n = p.len()
+    let i: u64 = n
+    while i > 0 {
+        if p.byte(i - 1) == 47u8 {
+            break
+        }
+        i -= 1
+    }
+    slice_owned(p, i, n)
+}
+
+priv fn tok_eq(tokens: Vec<str>, idx: u64, val: str) -> bool {
+    if idx >= tokens.len() {
+        return false
+    }
+    tokens[idx] == val
+}
+
+priv fn has_exact_token(tokens: Vec<str>, val: str) -> bool {
+    for i in 0..tokens.len() {
+        if tokens[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_token_prefix(tokens: Vec<str>, prefix: str) -> bool {
+    for i in 0..tokens.len() {
+        if tokens[i].starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_short_flag(tokens: Vec<str>, start: u64, flag_byte: u8) -> bool {
+    for i in start..tokens.len() {
+        let tok = tokens[i]
+        if tok == "--" {
+            return false
+        }
+        if tok.len() >= 2 && tok.byte(0) == 45u8 && tok.byte(1) != 45u8 {
+            loop (j: u64 = 1) {
+                if j >= tok.len() { break }
+                if tok.byte(j) == flag_byte {
+                    return true
+                }
+                continue(j + 1)
+            }
+        }
+    }
+    false
+}
+
+priv fn has_dash_digits_flag(tokens: Vec<str>, start: u64) -> bool {
+    for i in start..tokens.len() {
+        let tok = tokens[i]
+        if tok == "--" {
+            return false
+        }
+        if tok.len() >= 2 && tok.byte(0) == 45u8 && is_ascii_digit(tok.byte(1)) {
+            let all_digits = loop (j: u64 = 1) {
+                if j >= tok.len() { break true }
+                if !is_ascii_digit(tok.byte(j)) { break false }
+                continue(j + 1)
+            }
+            if all_digits {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================
+// Command parser (quote/escape-aware, chain/pipe/redirect/wrapper)
+// ============================================================
+
+priv fn split_chain_clauses(cmd: str) -> Vec<str> {
+    let clauses: Vec<str> = []
+    let n = cmd.len()
+    let start: u64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let b = cmd.byte(i)
+        if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34u8 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if b == 92u8 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == 59u8 || b == 10u8 {
+            let part = slice_owned(cmd, start, i)
+            let t = part.trim()
+            if !t.is_empty() {
+                clauses.push(t.clone())
+            }
+            start = i + 1
+            i += 1
+            continue
+        }
+        if b == 38u8 && i + 1 < n && cmd.byte(i + 1) == 38u8 {
+            let part = slice_owned(cmd, start, i)
+            let t = part.trim()
+            if !t.is_empty() {
+                clauses.push(t.clone())
+            }
+            start = i + 2
+            i += 2
+            continue
+        }
+        if b == 124u8 && i + 1 < n && cmd.byte(i + 1) == 124u8 {
+            let part = slice_owned(cmd, start, i)
+            let t = part.trim()
+            if !t.is_empty() {
+                clauses.push(t.clone())
+            }
+            start = i + 2
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let tail = slice_owned(cmd, start, n)
+    let tt = tail.trim()
+    if !tt.is_empty() {
+        clauses.push(tt.clone())
+    }
+    clauses
+}
+
+priv fn split_pipe_stages(clause: str) -> Vec<str> {
+    let stages: Vec<str> = []
+    let n = clause.len()
+    let start: u64 = 0
+    let in_single = false
+    let in_double = false
+    let i: u64 = 0
+    while i < n {
+        let b = clause.byte(i)
+        if in_single {
+            if b == 39u8 {
+                in_single = false
+            }
+            i += 1
+            continue
+        }
+        if in_double {
+            if b == 92u8 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34u8 {
+                in_double = false
+            }
+            i += 1
+            continue
+        }
+        if b == 92u8 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == 39u8 {
+            in_single = true
+            i += 1
+            continue
+        }
+        if b == 34u8 {
+            in_double = true
+            i += 1
+            continue
+        }
+        if b == 124u8 {
+            let part = slice_owned(clause, start, i)
+            let t = part.trim()
+            if !t.is_empty() {
+                stages.push(t.clone())
+            }
+            if i + 1 < n && clause.byte(i + 1) == 38u8 {
+                start = i + 2
+                i += 2
+            } else {
+                start = i + 1
+                i += 1
+            }
+            continue
+        }
+        i += 1
+    }
+    let tail = slice_owned(clause, start, n)
+    let tt = tail.trim()
+    if !tt.is_empty() {
+        stages.push(tt.clone())
+    }
+    stages
+}
+
+priv fn match_bare_redirect_op_len(s: str, pos: u64) -> u64 {
+    if starts_with_at(s, pos, "&>>") { return 3u64 }
+    if starts_with_at(s, pos, "&>") { return 2u64 }
+    if starts_with_at(s, pos, ">>") { return 2u64 }
+    if starts_with_at(s, pos, "<<") { return 2u64 }
+    if starts_with_at(s, pos, ">&") { return 2u64 }
+    if starts_with_at(s, pos, "<&") { return 2u64 }
+    if starts_with_at(s, pos, ">|") { return 2u64 }
+    if starts_with_at(s, pos, ">") { return 1u64 }
+    if starts_with_at(s, pos, "<") { return 1u64 }
+    0u64
+}
+
+priv fn match_redirect_op_len(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos < n {
+        let b = s.byte(pos)
+        if b == 48u8 || b == 49u8 || b == 50u8 {
+            let inner = match_bare_redirect_op_len(s, pos + 1)
+            if inner > 0 {
+                return 1u64 + inner
+            }
+        }
+    }
+    match_bare_redirect_op_len(s, pos)
+}
+
+priv fn consume_word(s: str, start: u64, stop_on_redir: bool) -> (str, u64) {
+    let n = s.len()
+    let i = start
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        let b = s.byte(i)
+        if is_ascii_ws(b) {
+            break
+        }
+        if stop_on_redir && match_bare_redirect_op_len(s, i) > 0 {
+            break
+        }
+        if b == 39u8 {
+            i += 1
+            let qstart = i
+            while i < n && s.byte(i) != 39u8 {
+                i = next_char_end(s, i)
+            }
+            out.push_str(slice_owned(s, qstart, i))
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        if b == 34u8 {
+            i += 1
+            while i < n && s.byte(i) != 34u8 {
+                if s.byte(i) == 92u8 && i + 1 < n {
+                    let next_b = s.byte(i + 1)
+                    if next_b == 34u8 || next_b == 92u8 || next_b == 36u8 || next_b == 96u8 {
+                        let cend = next_char_end(s, i + 1)
+                        out.push_str(slice_owned(s, i + 1, cend))
+                        i = cend
+                        continue
+                    }
+                }
+                let cend = next_char_end(s, i)
+                out.push_str(slice_owned(s, i, cend))
+                i = cend
+            }
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        if b == 92u8 && i + 1 < n {
+            let cend = next_char_end(s, i + 1)
+            out.push_str(slice_owned(s, i + 1, cend))
+            i = cend
+            continue
+        }
+        let cend = next_char_end(s, i)
+        out.push_str(slice_owned(s, i, cend))
+        i = cend
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), i)
+}
+
+priv fn tokenize_stage_no_redirects(stage: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let n = stage.len()
+    let i: u64 = 0
+    let skip_next = false
+    while i < n {
+        while i < n && is_ascii_ws(stage.byte(i)) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let rlen = match_redirect_op_len(stage, i)
+        if rlen > 0 {
+            i += rlen
+            if i < n && !is_ascii_ws(stage.byte(i)) {
+                let (_, after) = consume_word(stage, i, false)
+                i = after
+            } else {
+                skip_next = true
+            }
+            continue
+        }
+        let (tok, after) = consume_word(stage, i, true)
+        i = after
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if !tok.is_empty() {
+            tokens.push(tok)
+        }
+    }
+    tokens
+}
+
+priv fn is_env_assignment(tok: str) -> bool {
+    let n = tok.len()
+    if n < 2 {
+        return false
+    }
+    let b0 = tok.byte(0)
+    if !is_ascii_alpha(b0) && b0 != 95u8 {
+        return false
+    }
+    loop (i: u64 = 1) {
+        if i >= n { break false }
+        let b = tok.byte(i)
+        if b == 61u8 {
+            break true
+        }
+        if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != 95u8 {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_sudo_arg_flag(tok: str) -> bool {
+    tok == "-u"
+        || tok == "-g"
+        || tok == "-C"
+        || tok == "-D"
+        || tok == "-R"
+        || tok == "-T"
+        || tok == "-h"
+        || tok == "-p"
+        || tok == "-r"
+        || tok == "-t"
+        || tok == "-U"
+        || tok == "--user"
+        || tok == "--group"
+        || tok == "--close-from"
+        || tok == "--chdir"
+        || tok == "--chroot"
+        || tok == "--command-timeout"
+        || tok == "--host"
+        || tok == "--prompt"
+        || tok == "--role"
+        || tok == "--type"
+        || tok == "--other-user"
+}
+
+priv fn strip_wrapper_prefixes(tokens: Vec<str>) -> Vec<str> {
+    let n = tokens.len()
+    let i: u64 = 0
+    while i < n {
+        let tok = tokens[i]
+        if is_env_assignment(tok) {
+            i += 1
+            continue
+        }
+        let w = path_basename(tok)
+        if w == "env" {
+            i += 1
+            while i < n {
+                let f = tokens[i]
+                if f == "--" {
+                    i += 1
+                    break
+                }
+                if f == "-u" || f == "-C" || f == "--unset" || f == "--chdir" || f == "-S" {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if f.starts_with("-") && f.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if w == "time" {
+            i += 1
+            while i < n {
+                let f = tokens[i]
+                if f == "--" {
+                    i += 1
+                    break
+                }
+                if f == "-f" || f == "--format" || f == "-o" || f == "--output" {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if f.starts_with("-") && f.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if w == "nice" {
+            i += 1
+            while i < n {
+                let f = tokens[i]
+                if f == "--" {
+                    i += 1
+                    break
+                }
+                if f == "-n" || f == "--adjustment" {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if f.starts_with("-") && f.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if w == "nohup" {
+            i += 1
+            continue
+        }
+        if w == "sudo" {
+            i += 1
+            while i < n {
+                let f = tokens[i]
+                if f == "--" {
+                    i += 1
+                    break
+                }
+                if is_sudo_arg_flag(f) {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if f.starts_with("-") && f.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        if w == "timeout" {
+            i += 1
+            while i < n {
+                let f = tokens[i]
+                if f == "--" {
+                    i += 1
+                    break
+                }
+                if f == "-k" || f == "-s" || f == "--kill-after" || f == "--signal" {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if f.starts_with("-") && f.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            // Skip timeout duration argument.
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        if w == "stdbuf" {
+            i += 1
+            while i < n {
+                let f = tokens[i]
+                if f == "--" {
+                    i += 1
+                    break
+                }
+                if f == "-i" || f == "-o" || f == "-e" {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if f.starts_with("-") && f.len() > 1 {
+                    i += 1
+                    continue
+                }
+                break
+            }
+            continue
+        }
+        break
+    }
+    let out: Vec<str> = []
+    for j in i..n {
+        out.push(tokens[j].clone())
+    }
+    out
+}
+
+priv fn join_tokens(tokens: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        if i > 0 {
+            b.push_str(" ")
+        }
+        b.push_str(tokens[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn empty_stage() -> StageInfo {
+    let toks: Vec<str> = []
+    StageInfo {
+        tokens: toks
+        cmd_word: ""
+        raw_text: ""
+    }
+}
+
+priv fn build_stage_info(raw_stage: str) -> StageInfo {
+    let raw_toks = tokenize_stage_no_redirects(raw_stage)
+    let toks = strip_wrapper_prefixes(raw_toks)
+    if toks.is_empty() {
+        return empty_stage()
+    }
+    let cmd_word = path_basename(toks[0])
+    let raw_text = join_tokens(toks)
+    StageInfo {
+        tokens: toks
+        cmd_word: cmd_word
+        raw_text: raw_text
+    }
+}
+
+priv fn is_neutral_passthrough_cmd(w: str) -> bool {
+    w == "cat"
+        || w == "tee"
+        || w == "sort"
+        || w == "uniq"
+        || w == "tr"
+        || w == "col"
+        || w == "less"
+        || w == "more"
+}
+
+priv fn is_limiter_or_extractor_stage(stage: StageInfo, is_piped_final: bool) -> bool {
+    let w = stage.cmd_word
+    if w == "wc" || w == "jq" || w == "cut" || w == "awk" || w == "gawk" || w == "mawk" {
+        return true
+    }
+    if w == "sed" {
+        return has_short_flag(stage.tokens, 1u64, 110u8)
+            || has_exact_token(stage.tokens, "--quiet")
+            || has_exact_token(stage.tokens, "--silent")
+    }
+    if w == "python" || w == "python3" {
+        return has_exact_token(stage.tokens, "-c")
+    }
+    if w == "head" {
+        if is_piped_final {
+            return true
+        }
+        return has_short_flag(stage.tokens, 1u64, 110u8)
+            || has_short_flag(stage.tokens, 1u64, 99u8)
+            || has_dash_digits_flag(stage.tokens, 1u64)
+            || has_exact_token(stage.tokens, "--lines")
+            || has_token_prefix(stage.tokens, "--lines=")
+            || has_exact_token(stage.tokens, "--bytes")
+            || has_token_prefix(stage.tokens, "--bytes=")
+    }
+    if w == "tail" {
+        if is_piped_final {
+            return true
+        }
+        return has_short_flag(stage.tokens, 1u64, 110u8)
+            || has_short_flag(stage.tokens, 1u64, 99u8)
+            || has_dash_digits_flag(stage.tokens, 1u64)
+            || has_exact_token(stage.tokens, "--lines")
+            || has_token_prefix(stage.tokens, "--lines=")
+            || has_exact_token(stage.tokens, "--bytes")
+            || has_token_prefix(stage.tokens, "--bytes=")
+    }
+    false
+}
+
+priv fn clone_stage(s: StageInfo) -> StageInfo {
+    let toks: Vec<str> = []
+    for i in 0..s.tokens.len() {
+        toks.push(s.tokens[i].clone())
+    }
+    StageInfo {
+        tokens: toks
+        cmd_word: s.cmd_word.clone()
+        raw_text: s.raw_text.clone()
+    }
+}
+
+priv fn parse_command_context(command: str) -> CommandContext {
+    let clauses = split_chain_clauses(command)
+    if clauses.is_empty() {
+        return CommandContext {
+            final_stage: empty_stage()
+            producer_stage: empty_stage()
+            is_piped: false
+        }
+    }
+    let last_clause = clauses[clauses.len() - 1]
+    let raw_stages = split_pipe_stages(last_clause)
+    let stages: Vec<StageInfo> = []
+    for i in 0..raw_stages.len() {
+        let info = build_stage_info(raw_stages[i])
+        if !info.tokens.is_empty() {
+            stages.push(info)
+        }
+    }
+    if stages.is_empty() {
+        return CommandContext {
+            final_stage: empty_stage()
+            producer_stage: empty_stage()
+            is_piped: false
+        }
+    }
+    let slen = stages.len()
+    let final_idx = slen - 1
+    let producer_idx = if is_neutral_passthrough_cmd(stages[final_idx].cmd_word) {
+        let found_idx = 0u64
+        let k = slen
+        while k > 0 {
+            let idx = k - 1
+            if !is_neutral_passthrough_cmd(stages[idx].cmd_word) {
+                found_idx = idx
+                break
+            }
+            k -= 1
+        }
+        found_idx
+    } else {
+        final_idx
+    }
+    CommandContext {
+        final_stage: clone_stage(stages[final_idx])
+        producer_stage: clone_stage(stages[producer_idx])
+        is_piped: slen > 1
+    }
+}
+
+priv fn git_subcommand_idx(stage: StageInfo) -> Option<u64> {
+    if stage.cmd_word != "git" {
+        return .None
+    }
+    let n = stage.tokens.len()
+    let i: u64 = 1
+    while i < n {
+        let tok = stage.tokens[i]
+        if tok == "-C" || tok == "-c" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--exec-path" {
+            i += 1
+            if i < n { i += 1 }
+            continue
+        }
+        if tok.starts_with("-") {
+            i += 1
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn is_git_subcommand(stage: StageInfo, sub: str) -> bool {
+    match git_subcommand_idx(stage) {
+        .Some(idx) => tok_eq(stage.tokens, idx, sub)
+        .None => false
+    }
+}
+
+priv fn cargo_subcommand_idx(stage: StageInfo) -> Option<u64> {
+    if stage.cmd_word != "cargo" {
+        return .None
+    }
+    let n = stage.tokens.len()
+    let i: u64 = 1
+    while i < n {
+        let tok = stage.tokens[i]
+        if tok.starts_with("+") {
+            i += 1
+            continue
+        }
+        if tok == "-C" || tok == "--config" || tok == "--manifest-path" || tok == "--target-dir" {
+            i += 1
+            if i < n { i += 1 }
+            continue
+        }
+        if tok.starts_with("-") {
+            i += 1
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn is_cargo_subcommand(stage: StageInfo, sub: str) -> bool {
+    match cargo_subcommand_idx(stage) {
+        .Some(idx) => tok_eq(stage.tokens, idx, sub)
+        .None => false
+    }
+}
+
+priv fn has_skip_flag(stage: StageInfo) -> bool {
+    for i in 1..stage.tokens.len() {
+        let tok = stage.tokens[i]
+        if tok == "--json"
+            || tok.starts_with("--json=")
+            || tok == "--porcelain"
+            || tok.starts_with("--porcelain=")
+            || tok == "--null"
+            || tok == "--print0"
+            || tok == "-print0" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn should_skip_stage(stage: StageInfo, is_piped_final: bool) -> bool {
+    if stage.tokens.is_empty() {
+        return false
+    }
+    let w = stage.cmd_word
+    // Self-invocations
+    if w == "blood-bash-optimizer" || w == "blood_bash_optimizer" || w == "expand" {
+        return true
+    }
+    // Explicit pipe/CLI limiters & extractors
+    if is_limiter_or_extractor_stage(stage, is_piped_final) {
+        return true
+    }
+    // Structured/machine output flags
+    if has_skip_flag(stage) {
+        return true
+    }
+    // git status -s / --short / --porcelain
+    match git_subcommand_idx(stage) {
+        .Some(sub_idx) => {
+            if tok_eq(stage.tokens, sub_idx, "status") {
+                if has_short_flag(stage.tokens, sub_idx + 1, 115u8)
+                    || has_exact_token(stage.tokens, "--short") {
+                    return true
+                }
+            } else if tok_eq(stage.tokens, sub_idx, "log") {
+                for i in (sub_idx + 1)..stage.tokens.len() {
+                    let tok = stage.tokens[i]
+                    if tok == "--oneline"
+                        || tok == "--format"
+                        || tok.starts_with("--format=")
+                        || tok == "--pretty"
+                        || tok.starts_with("--pretty=")
+                        || tok == "-p"
+                        || tok == "--patch" {
+                        return true
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    // find -exec / -execdir / -delete / -print0
+    if w == "find" {
+        for i in 1..stage.tokens.len() {
+            let tok = stage.tokens[i]
+            if tok == "-exec" || tok == "-execdir" || tok == "-delete" || tok == "-print0" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn should_skip_context(ctx: CommandContext) -> bool {
+    if should_skip_stage(ctx.final_stage, ctx.is_piped) {
+        return true
+    }
+    if ctx.is_piped && ctx.producer_stage.raw_text != ctx.final_stage.raw_text {
+        if should_skip_stage(ctx.producer_stage, false) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================
+// Raw content checks
+// ============================================================
+
+/// Checks if a line begins with a grep/rg-style `file:line:` prefix (no spaces in path, >=1 digit line num).
+priv fn is_file_line_hit(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == 58u8 {
+            break
+        }
+        if is_ascii_ws(b) {
+            return false
+        }
+        i += 1
+    }
+    if i == 0 || i + 2 >= n {
+        return false
+    }
+    let j: u64 = i + 1
+    let digits: u64 = 0
+    while j < n && is_ascii_digit(line.byte(j)) {
+        digits += 1
+        j += 1
+    }
+    digits > 0 && j < n && line.byte(j) == 58u8
+}
+
+/// Parses `file:line:text` into `(file, line_num, text)`. Returns `.None` if not matching.
+priv fn parse_grep_hit(line: str) -> Option<(str, str, str)> {
+    let n = line.len()
+    let c1: u64 = 0
+    while c1 < n {
+        let b = line.byte(c1)
+        if b == 58u8 {
+            break
+        }
+        if is_ascii_ws(b) {
+            return .None
+        }
+        c1 += 1
+    }
+    if c1 == 0 || c1 + 2 >= n {
+        return .None
+    }
+    let c2: u64 = c1 + 1
+    let digits: u64 = 0
+    while c2 < n && is_ascii_digit(line.byte(c2)) {
+        digits += 1
+        c2 += 1
+    }
+    if digits == 0 || c2 >= n || line.byte(c2) != 58u8 {
+        return .None
+    }
+    let file_v: view str = line[0..c1]
+    let num_v: view str = line[c1 + 1..c2]
+    let rest_v: view str = line[c2 + 1..n]
+    .Some((file_v.to_owned(), num_v.to_owned(), rest_v.to_owned()))
+}
+
+priv fn has_error_marker(s: str) -> bool {
+    s.contains("error:")
+        || s.contains("fatal:")
+        || s.contains("panic:")
+        || s.contains("Traceback")
+        || s.contains("FAILED")
+}
+
+pub fn text_has_error_marker(s: str) -> bool {
+    has_error_marker(s)
+}
+
+priv fn is_high_error_density(raw: str) -> bool {
+    let non_empty: u64 = 0
+    let err_lines: u64 = 0
+    let at: u64 = 0
+    let n = raw.len()
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        let lv: view str = raw[start..end]
+        let trimmed = lv.trim()
+        if !trimmed.is_empty() {
+            non_empty += 1
+            if !is_file_line_hit(trimmed) && has_error_marker(trimmed) {
+                err_lines += 1
+            }
+        }
+    }
+    err_lines >= 3 && err_lines * 10 > non_empty
+}
+
+priv fn strip_trailing_slash(s: str) -> str {
+    if s.ends_with("/") && s.len() > 1 {
+        let v: view str = s[0..s.len() - 1]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn noise_dir_prefix(path: str, cmd: str) -> Option<str> {
+    let dirs: [str; 6] = [
+        "node_modules/",
+        "dist/",
+        "build/",
+        ".git/",
+        "vendor/",
+        "target/",
+    ]
+    for i in 0..6u64 {
+        let d = dirs[i]
+        let bare = strip_trailing_slash(d)
+        if cmd.contains(bare) {
+            continue
+        }
+        if path.starts_with(d) || path.contains("/$d") {
+            return .Some(d.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_noise_parent_dir(dir: str, cmd: str) -> bool {
+    let dirs: [str; 6] = [
+        "node_modules",
+        "dist",
+        "build",
+        ".git",
+        "vendor",
+        "target",
+    ]
+    for i in 0..6u64 {
+        let d = dirs[i]
+        if cmd.contains(d) {
+            continue
+        }
+        if dir == d
+            || dir.starts_with("$d/")
+            || dir.ends_with("/$d")
+            || dir.contains("/$d/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Safely trims `text` to at most `max_bytes` on a UTF-8 line boundary.
+pub fn trim_preview_to_budget(text: str, max_bytes: u64, total_raw_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let note = "\n... (trimmed; $total_raw_bytes bytes archived)"
+    if max_bytes <= note.len() + 16 {
+        let cut = std.text.floor_char_boundary(text, max_bytes)
+        let v: view str = text[0..cut]
+        return v.to_owned()
+    }
+    let limit = max_bytes - note.len()
+    let safe_limit = std.text.floor_char_boundary(text, limit)
+    let cut: u64 = safe_limit
+    let i: u64 = safe_limit
+    while i > 0 {
+        if text.byte(i - 1) == 10u8 {
+            cut = i - 1
+            break
+        }
+        i -= 1
+    }
+    if cut == 0 {
+        cut = safe_limit
+    }
+    let v: view str = text[0..cut]
+    let out = std.bytes.Bytes.new()
+    out.push_str(v)
+    out.push_str(note)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================
+// Handler: git status
+// ============================================================
+
+priv fn format_status_section(mut out: std.bytes.Bytes, label: str, items: Vec<str>, max_show: u64) {
+    let total = items.len()
+    if total == 0 {
+        return
+    }
+    out.push_str("$label ($total):\n")
+    let show = if total < max_show { total } else { max_show }
+    for i in 0..show {
+        out.push_str("  ")
+        out.push_str(items[i])
+        out.push_str("\n")
+    }
+    if total > show {
+        let omitted = total - show
+        out.push_str("  ... (+$omitted more)\n")
+    }
+}
+
+priv fn handle_git_status(lines: Vec<str>) -> Option<str> {
+    let is_status = for i in 0..lines.len() {
+        let l = lines[i]
+        if l.starts_with("On branch ")
+            || l.starts_with("HEAD detached")
+            || l.starts_with("Changes to be committed:")
+            || l.starts_with("Changes not staged for commit:")
+            || l.starts_with("Untracked files:")
+            || l.starts_with("Unmerged paths:") {
+            break true
+        }
+    } else {
+        false
+    }
+    if !is_status {
+        return .None
+    }
+    let branch: str = ""
+    let unmerged: Vec<str> = []
+    let staged: Vec<str> = []
+    let unstaged: Vec<str> = []
+    let untracked: Vec<str> = []
+    let section: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let t = line.trim()
+        if t.starts_with("On branch ") || t.starts_with("HEAD detached") {
+            if branch.is_empty() {
+                branch = t.clone()
+            }
+            continue
+        }
+        if t.starts_with("Unmerged paths:") { section = 1; continue }
+        if t.starts_with("Changes to be committed:") { section = 2; continue }
+        if t.starts_with("Changes not staged for commit:") { section = 3; continue }
+        if t.starts_with("Untracked files:") { section = 4; continue }
+        if t.starts_with("no changes added") || t.starts_with("nothing added") {
+            section = 0
+            continue
+        }
+        if t.is_empty() || t.starts_with("(use \"git ") || t.starts_with("(all conflicts fixed") {
+            continue
+        }
+        if section == 1 {
+            unmerged.push(t.clone())
+        } else if section == 2 {
+            staged.push(t.clone())
+        } else if section == 3 {
+            unstaged.push(t.clone())
+        } else if section == 4 {
+            untracked.push(t.clone())
+        }
+    }
+    let total_items = unmerged.len() + staged.len() + unstaged.len() + untracked.len()
+    if total_items == 0 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    if !branch.is_empty() {
+        out.push_str(branch)
+        out.push_str("\n")
+    }
+    format_status_section(mut out, "unmerged", unmerged, 20)
+    format_status_section(mut out, "staged", staged, 10)
+    format_status_section(mut out, "unstaged", unstaged, 10)
+    format_status_section(mut out, "untracked", untracked, 10)
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: git log
+// ============================================================
+
+priv fn is_hex_hash(s: str) -> bool {
+    if s.len() < 7 || s.len() > 64 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i >= s.len() { break true }
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !ok { break false }
+        continue(i + 1)
+    }
+}
+
+priv fn first_word(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && !is_ascii_ws(t.byte(i)) {
+        i += 1
+    }
+    slice_owned(t, 0, i)
+}
+
+priv fn compact_author(raw: str) -> str {
+    let t = raw.trim()
+    match (try t.find("<")) {
+        .Ok(idx) => {
+            let v: view str = t[0..idx]
+            let name = v.trim()
+            if !name.is_empty() { name.clone() } else { t.clone() }
+        }
+        .Err(NotFound { .. }) => t.clone()
+    }
+}
+
+priv fn compact_date(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() > 16 {
+        let cut = std.text.floor_char_boundary(t, 16)
+        let v: view str = t[0..cut]
+        v.trim().clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn handle_git_log(lines: Vec<str>) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let commits: u64 = 0
+    let hash: str = ""
+    let author: str = ""
+    let date: str = ""
+    let subject: str = ""
+    let in_commit = false
+    let saw_blank_after_hdr = false
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("commit ") {
+            if in_commit && !hash.is_empty() {
+                let sh: view str = if hash.len() > 8 { hash[0..8] } else { hash[0..hash.len()] }
+                out.push_str(sh)
+                out.push_str(" ")
+                out.push_str(date)
+                out.push_str(" ")
+                out.push_str(author)
+                out.push_str(" | ")
+                out.push_str(subject)
+                out.push_str("\n")
+                commits += 1
+            }
+            let rest_v: view str = line[7..line.len()]
+            let tok = first_word(rest_v.trim())
+            if !is_hex_hash(tok) {
+                return .None
+            }
+            hash = tok
+            author = ""
+            date = ""
+            subject = ""
+            in_commit = true
+            saw_blank_after_hdr = false
+            continue
+        }
+        if !in_commit {
+            continue
+        }
+        if line.starts_with("Author:") {
+            let v: view str = line[7..line.len()]
+            author = compact_author(v.clone())
+        } else if line.starts_with("Date:") {
+            let v: view str = line[5..line.len()]
+            date = compact_date(v.clone())
+        } else if line.trim().is_empty() {
+            saw_blank_after_hdr = true
+        } else if saw_blank_after_hdr && subject.is_empty() {
+            subject = line.trim().clone()
+        }
+    }
+    if in_commit && !hash.is_empty() {
+        let sh: view str = if hash.len() > 8 { hash[0..8] } else { hash[0..hash.len()] }
+        out.push_str(sh)
+        out.push_str(" ")
+        out.push_str(date)
+        out.push_str(" ")
+        out.push_str(author)
+        out.push_str(" | ")
+        out.push_str(subject)
+        out.push_str("\n")
+        commits += 1
+    }
+    if commits < 5 {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: ls -l
+// ============================================================
+
+priv fn is_ls_long_line(line: str) -> bool {
+    if line.len() < 10 {
+        return false
+    }
+    let c0 = line.byte(0)
+    let is_type = c0 == 100u8 || c0 == 45u8 || c0 == 108u8 || c0 == 99u8 || c0 == 98u8 || c0 == 112u8 || c0 == 115u8
+    if !is_type {
+        return false
+    }
+    let c1 = line.byte(1)
+    let c2 = line.byte(2)
+    let c3 = line.byte(3)
+    (c1 == 114u8 || c1 == 45u8) && (c2 == 119u8 || c2 == 45u8) && (c3 == 120u8 || c3 == 45u8 || c3 == 115u8 || c3 == 83u8)
+}
+
+priv fn extract_ls_name(line: str) -> str {
+    let t = line.trim()
+    let base = match (try t.find(" -> ")) {
+        .Ok(idx) => {
+            let v: view str = t[0..idx]
+            v.trim().clone()
+        }
+        .Err(NotFound { .. }) => t.clone()
+    }
+    let n = base.len()
+    let i: u64 = n
+    while i > 0 && !is_ascii_ws(base.byte(i - 1)) {
+        i -= 1
+    }
+    slice_owned(base, i, n)
+}
+
+priv fn handle_ls(lines: Vec<str>) -> Option<str> {
+    if lines.len() < 45 {
+        return .None
+    }
+    let long_hits: u64 = 0
+    let sample_limit = if lines.len() < 20 { lines.len() } else { 20 }
+    for i in 0..sample_limit {
+        if is_ls_long_line(lines[i]) {
+            long_hits += 1
+        }
+    }
+    if long_hits < 5 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..40u64 {
+        out.push_str(lines[i])
+        out.push_str("\n")
+    }
+    let names: Vec<str> = []
+    for i in 40..lines.len() {
+        let l = lines[i].trim()
+        if l.is_empty() {
+            continue
+        }
+        names.push(extract_ls_name(l))
+    }
+    if names.is_empty() {
+        return .None
+    }
+    out.push_str("... (+")
+    out.push_u64(names.len())
+    out.push_str(" more entries): ")
+    for i in 0..names.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(names[i])
+    }
+    out.push_str("\n")
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: grep / rg / ag / ack / git grep
+// ============================================================
+
+priv fn handle_grep(lines: Vec<str>, cmd: str) -> Option<str> needs { std.sys.Random } {
+    if lines.len() < 25 {
+        return .None
+    }
+    let file_hits = new_str_vec_map()
+    let file_order: Vec<str> = []
+    let noise_hits = new_str_u64_map()
+    let noise_files = new_str_u64_map()
+    let noise_seen = new_str_u64_map()
+    let noise_order: Vec<str> = []
+    let total_hits: u64 = 0
+    let unmatched: Vec<str> = []
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            continue
+        }
+        match parse_grep_hit(line) {
+            .Some((file, lnum, text)) => {
+                total_hits += 1
+                match noise_dir_prefix(file, cmd) {
+                    .Some(nd) => {
+                        match noise_hits.index_of_str_opt(nd) {
+                            .Some(idx) => {
+                                noise_hits.with_value_mut(idx) { mut v => v += 1 }
+                            }
+                            .None => {
+                                noise_hits.insert(nd.clone(), 1u64)
+                                noise_files.insert(nd.clone(), 0u64)
+                                noise_order.push(nd.clone())
+                            }
+                        }
+                        if noise_seen.index_of_str_opt(file).is_none() {
+                            noise_seen.insert(file.clone(), 1u64)
+                            match noise_files.index_of_str_opt(nd) {
+                                .Some(idx) => {
+                                    noise_files.with_value_mut(idx) { mut v => v += 1 }
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {
+                        let entry = "  L$lnum: ${text.trim()}"
+                        match file_hits.index_of_str_opt(file) {
+                            .Some(idx) => {
+                                file_hits.push_at(idx, move entry)
+                            }
+                            .None => {
+                                let v: Vec<str> = [move entry]
+                                file_hits.insert(file.clone(), move v)
+                                file_order.push(file.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            .None => {
+                if unmatched.len() < 5 {
+                    unmatched.push(line.clone())
+                }
+            }
+        }
+    }
+
+    if total_hits < 20 {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.new()
+    let total_files = file_order.len()
+    out.push_str("[$total_hits hits across $total_files files")
+    if !noise_order.is_empty() {
+        out.push_str(" + folded noise dirs")
+    }
+    out.push_str("]\n")
+
+    let show_files = if total_files < 20 { total_files } else { 20 }
+    for fi in 0..show_files {
+        let f = file_order[fi]
+        match file_hits.get_view_str(f) {
+            .Some(hits_v) => {
+                let hlen = hits_v.len()
+                out.push_str("$f ($hlen):\n")
+                let show_h = if hlen < 3 { hlen } else { 3 }
+                for hi in 0..show_h {
+                    let h = hits_v[hi]
+                    let clipped = if h.len() > 140 {
+                        let cut = std.text.floor_char_boundary(h, 140)
+                        let v: view str = h[0..cut]
+                        "$v..."
+                    } else {
+                        h.clone()
+                    }
+                    out.push_str(clipped)
+                    out.push_str("\n")
+                }
+                if hlen > show_h {
+                    let more = hlen - show_h
+                    out.push_str("  ... (+$more more in file)\n")
+                }
+            }
+            .None => {}
+        }
+    }
+
+    if total_files > show_files {
+        let rem_files = total_files - show_files
+        out.push_str("Remaining files ($rem_files):\n")
+        let max_list = if total_files < 45 { total_files } else { 45 }
+        for fi in show_files..max_list {
+            let f = file_order[fi]
+            let cnt = match file_hits.get_view_str(f) {
+                .Some(hv) => hv.len()
+                .None => 0u64
+            }
+            out.push_str("  $f ($cnt hits)\n")
+        }
+        if total_files > max_list {
+            let extra_files = total_files - max_list
+            let extra_hits: u64 = 0
+            for fi in max_list..total_files {
+                let f = file_order[fi]
+                match file_hits.get_view_str(f) {
+                    .Some(hv) => { extra_hits += hv.len() }
+                    .None => {}
+                }
+            }
+            out.push_str("  ... (+$extra_files more files, $extra_hits hits)\n")
+        }
+    }
+
+    for ni in 0..noise_order.len() {
+        let nd = noise_order[ni]
+        let hc = noise_hits.get_cloned_str(nd) ?? 0u64
+        let fc = noise_files.get_cloned_str(nd) ?? 0u64
+        out.push_str("[folded noise: $nd — $hc hits in $fc files]\n")
+    }
+
+    if !unmatched.is_empty() {
+        out.push_str("[unmatched lines]\n")
+        for ui in 0..unmatched.len() {
+            out.push_str("  ")
+            out.push_str(unmatched[ui])
+            out.push_str("\n")
+        }
+    }
+
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: find
+// ============================================================
+
+priv fn split_parent_base(path: str) -> (str, str) {
+    let p = strip_trailing_slash(path.trim())
+    let n = p.len()
+    let i: u64 = n
+    while i > 0 {
+        if p.byte(i - 1) == 47u8 {
+            break
+        }
+        i -= 1
+    }
+    if i == 0 {
+        (".", p)
+    } else if i == 1 {
+        ("/", slice_owned(p, 1, n))
+    } else {
+        (slice_owned(p, 0, i - 1), slice_owned(p, i, n))
+    }
+}
+
+priv fn handle_find(lines: Vec<str>, cmd: str) -> Option<str> needs { std.sys.Random } {
+    if lines.len() < 40 {
+        return .None
+    }
+    let dir_entries = new_str_vec_map()
+    let dir_order: Vec<str> = []
+    let total_paths: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        total_paths += 1
+        let (parent, base) = split_parent_base(line)
+        match dir_entries.index_of_str_opt(parent) {
+            .Some(idx) => dir_entries.push_at(idx, move base)
+            .None => {
+                let v: Vec<str> = [move base]
+                dir_entries.insert(parent.clone(), move v)
+                dir_order.push(parent)
+            }
+        }
+    }
+    if total_paths < 40 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[$total_paths paths in ${dir_order.len()} dirs]\n")
+    for i in 0..dir_order.len() {
+        let d = dir_order[i]
+        match dir_entries.get_view_str(d) {
+            .Some(ev) => {
+                let cnt = ev.len()
+                let noise = is_noise_parent_dir(d, cmd)
+                if !noise && cnt <= 8 {
+                    for j in 0..cnt {
+                        let e = ev[j]
+                        if d == "." {
+                            out.push_str(e)
+                        } else if d == "/" {
+                            out.push_str("/")
+                            out.push_str(e)
+                        } else {
+                            out.push_str(d)
+                            out.push_str("/")
+                            out.push_str(e)
+                        }
+                        out.push_str("\n")
+                    }
+                } else {
+                    out.push_str("$d/ ($cnt entries; sample: ")
+                    let s = if cnt < 3 { cnt } else { 3 }
+                    for j in 0..s {
+                        if j > 0 { out.push_str(", ") }
+                        out.push_str(ev[j])
+                    }
+                    out.push_str(")\n")
+                }
+            }
+            .None => {}
+        }
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: Test runners
+// ============================================================
+
+priv fn is_test_command(stage: StageInfo) -> bool {
+    let w = stage.cmd_word
+    let t = stage.tokens
+    if w == "pytest" || w == "jest" || w == "vitest" || w == "ctest" {
+        return true
+    }
+    if is_cargo_subcommand(stage, "test") {
+        return true
+    }
+    if w == "blood" && tok_eq(t, 1u64, "test") {
+        return true
+    }
+    if w == "bun" && tok_eq(t, 1u64, "test") {
+        return true
+    }
+    if w == "go" && tok_eq(t, 1u64, "test") {
+        return true
+    }
+    if w == "dotnet" && tok_eq(t, 1u64, "test") {
+        return true
+    }
+    if w == "make" && has_exact_token(t, "test") {
+        return true
+    }
+    if w == "npm" || w == "pnpm" || w == "yarn" {
+        if tok_eq(t, 1u64, "test") || (tok_eq(t, 1u64, "run") && tok_eq(t, 2u64, "test")) {
+            return true
+        }
+    }
+    if w == "npx" && (tok_eq(t, 1u64, "vitest") || tok_eq(t, 1u64, "jest")) {
+        return true
+    }
+    if (w == "python" || w == "python3") && tok_eq(t, 1u64, "-m") && tok_eq(t, 2u64, "pytest") {
+        return true
+    }
+    if w == "uv" && tok_eq(t, 1u64, "run") && tok_eq(t, 2u64, "pytest") {
+        return true
+    }
+    false
+}
+
+priv fn is_passing_test_noise(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() {
+        return false
+    }
+    if t.starts_with("(fail)")
+        || t.contains("FAILED")
+        || t.contains("FAIL ")
+        || t.contains("error:")
+        || t.contains("panic:")
+        || t.contains("Traceback") {
+        return false
+    }
+    // cargo test
+    if t.starts_with("test ") && t.ends_with(" ... ok") {
+        return true
+    }
+    // blood test
+    if t.starts_with("ok ") || (t.starts_with("test ") && t.ends_with(" ... PASS")) {
+        return true
+    }
+    // bun test
+    if t.starts_with("(pass) ") {
+        return true
+    }
+    // go test
+    if t.starts_with("=== RUN ")
+        || t.starts_with("=== PAUSE ")
+        || t.starts_with("=== CONT ")
+        || t.starts_with("--- PASS: ") {
+        return true
+    }
+    // jest / vitest / blood test PASS
+    if t.starts_with("PASS ") || t.starts_with("✓ ") {
+        return true
+    }
+    // pytest verbose
+    if t.ends_with(" PASSED") || t.contains(" PASSED [") {
+        return true
+    }
+    false
+}
+
+priv fn handle_test_runner(lines: Vec<str>) -> Option<str> {
+    if lines.len() < 15 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let stripped: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if is_passing_test_noise(line) {
+            stripped += 1
+        } else {
+            out.push_str(line)
+            out.push_str("\n")
+        }
+    }
+    if stripped < 3 {
+        return .None
+    }
+    out.push_str("[stripped $stripped passing/running test lines]\n")
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: build
+// ============================================================
+
+priv fn is_build_command(stage: StageInfo) -> bool {
+    let w = stage.cmd_word
+    let t = stage.tokens
+    if is_cargo_subcommand(stage, "build") || is_cargo_subcommand(stage, "check") {
+        return true
+    }
+    if w == "blood" && (tok_eq(t, 1u64, "build") || tok_eq(t, 1u64, "check")) {
+        return true
+    }
+    if w == "tsc" || w == "cmake" || w == "ninja" || w == "vite" || w == "webpack" || w == "esbuild" {
+        return true
+    }
+    if w == "make" && !is_test_command(stage) {
+        return true
+    }
+    if w == "bun" {
+        if tok_eq(t, 1u64, "build") || (tok_eq(t, 1u64, "run") && tok_eq(t, 2u64, "build")) {
+            return true
+        }
+    }
+    if w == "npm" || w == "pnpm" || w == "yarn" {
+        if tok_eq(t, 1u64, "build") || (tok_eq(t, 1u64, "run") && tok_eq(t, 2u64, "build")) {
+            return true
+        }
+    }
+    if w == "go" && tok_eq(t, 1u64, "build") {
+        return true
+    }
+    if w == "uv" {
+        if tok_eq(t, 1u64, "sync") || (tok_eq(t, 1u64, "pip") && tok_eq(t, 2u64, "install")) {
+            return true
+        }
+    }
+    if (w == "pip" || w == "pip3") && tok_eq(t, 1u64, "install") {
+        return true
+    }
+    false
+}
+
+priv fn contains_ts_error_code(s: str) -> bool {
+    let n = s.len()
+    if n < 5 {
+        return false
+    }
+    loop (i: u64 = 0) {
+        if i + 4 >= n { break false }
+        if s.byte(i) == 84u8 && s.byte(i + 1) == 83u8 && is_ascii_digit(s.byte(i + 2)) {
+            let digits: u64 = 0
+            let j: u64 = i + 2
+            while j < n && is_ascii_digit(s.byte(j)) {
+                digits += 1
+                j += 1
+            }
+            if digits >= 3 {
+                break true
+            }
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_diag_annotation_line(t: str) -> bool {
+    if t.starts_with("|") || t.starts_with("^") {
+        return true
+    }
+    // Rust/Blood source-span lines like "12 | let x = ..."
+    let n = t.len()
+    let i: u64 = 0
+    let digits: u64 = 0
+    while i < n && is_ascii_digit(t.byte(i)) {
+        digits += 1
+        i += 1
+    }
+    if digits > 0 {
+        while i < n && is_ascii_ws(t.byte(i)) {
+            i += 1
+        }
+        if i < n && t.byte(i) == 124u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_build_strong_error(line: str) -> bool {
+    let t = line.trim()
+    t.contains("error:")
+        || t.contains("error[")
+        || t.contains("fatal:")
+        || t.contains("FAILED")
+        || t.contains("undefined reference")
+        || t.contains("cannot find")
+        || contains_ts_error_code(t)
+}
+
+priv fn is_build_diagnostic_line(line: str) -> bool {
+    let t = line.trim()
+    if is_build_strong_error(line) {
+        return true
+    }
+    t.contains("warning:")
+        || t.contains("warning[")
+        || t.contains("note:")
+        || t.contains("help:")
+        || t.contains("-->")
+        || is_diag_annotation_line(t)
+}
+
+priv fn is_build_summary_line(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("Finished ")
+        || t.contains("Built in")
+        || t.contains("built in")
+        || t.starts_with("Successfully installed")
+        || t.starts_with("Compiled ")
+        || t.contains("Done in")
+}
+
+priv fn is_build_progress_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() {
+        return false
+    }
+    if is_build_diagnostic_line(line) || is_build_summary_line(line) {
+        return false
+    }
+    line.starts_with("   Compiling ")
+        || line.starts_with(" Downloading ")
+        || line.starts_with("  Downloaded ")
+        || line.starts_with("    Checking ")
+        || line.starts_with("    Updating ")
+        || line.starts_with("    Fetching ")
+        || line.starts_with("       Fresh ")
+        || line.starts_with("   Locking ")
+        || t.starts_with("make[")
+        || t.starts_with("Requirement already satisfied")
+        || t.starts_with("Collecting ")
+        || t.starts_with("Using cached ")
+        || t.starts_with("dist/")
+        || t.starts_with("[build]")
+        || t.starts_with("✓ built")
+}
+
+priv fn handle_build(lines: Vec<str>) -> Option<str> {
+    if lines.len() < 20 {
+        return .None
+    }
+    let strong_errors: u64 = 0
+    for i in 0..lines.len() {
+        if is_build_strong_error(lines[i]) {
+            strong_errors += 1
+        }
+    }
+    // Safe cap: never risk truncating or summarizing massive error dumps.
+    if strong_errors > 80 {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.new()
+    let collapsed: u64 = 0
+    let run_start: u64 = 0
+    let run_len: u64 = 0
+    let n = lines.len()
+    for i in 0..n {
+        let line = lines[i]
+        if is_build_progress_line(line) {
+            if run_len == 0 {
+                run_start = i
+            }
+            run_len += 1
+            continue
+        }
+        if run_len >= 2 {
+            out.push_str("[collapsed $run_len build progress lines]\n")
+            collapsed += run_len
+        } else if run_len == 1 {
+            out.push_str(lines[run_start])
+            out.push_str("\n")
+        }
+        run_len = 0
+        out.push_str(line)
+        out.push_str("\n")
+    }
+    if run_len >= 2 {
+        out.push_str("[collapsed $run_len build progress lines]\n")
+        collapsed += run_len
+    } else if run_len == 1 {
+        out.push_str(lines[run_start])
+        out.push_str("\n")
+    }
+    if collapsed < 5 {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: lint
+// ============================================================
+
+priv fn is_lint_command(stage: StageInfo) -> bool {
+    let w = stage.cmd_word
+    let t = stage.tokens
+    if w == "ruff"
+        || w == "eslint"
+        || w == "flake8"
+        || w == "mypy"
+        || w == "pyright"
+        || w == "biome"
+        || w == "oxlint"
+        || w == "golangci-lint"
+        || w == "shellcheck" {
+        return true
+    }
+    if w == "blood" && tok_eq(t, 1u64, "lint") {
+        return true
+    }
+    if is_cargo_subcommand(stage, "clippy") {
+        return true
+    }
+    false
+}
+
+priv fn is_lint_clean_or_progress(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("Checking ")
+        || t.starts_with("Checked ")
+        || t.contains("0 findings")
+        || t.starts_with("✓ ")
+}
+
+priv fn is_lint_summary_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() {
+        return false
+    }
+    t.starts_with("Found ")
+        || t.starts_with("✖ ")
+        || t.contains(" problems (")
+        || t.starts_with("Summary:")
+        || (t.contains("error") && t.contains("warning") && t.contains(","))
+        || (t.starts_with("warning: ") && t.contains(" generated "))
+        || t.starts_with("error: could not compile")
+        || t.contains("lint findings")
+        || t.contains("errors in ")
+}
+
+priv fn parse_lint_file_and_rule(line: str, current_file: str) -> (str, str) {
+    let t = line.trim()
+    // shellcheck: "In path/to/file.sh line 12:"
+    if t.starts_with("In ") {
+        let rest = slice_owned(t, 3, t.len())
+        let fw = first_word(rest)
+        if !fw.is_empty() {
+            return (fw, "")
+        }
+    }
+    // Check file:line(:col)?(:| -) ...
+    let n = t.len()
+    let c1: u64 = 0
+    while c1 < n {
+        let b = t.byte(c1)
+        if b == 58u8 { break }
+        if is_ascii_ws(b) { break }
+        c1 += 1
+    }
+    if c1 > 0 && c1 + 1 < n && t.byte(c1) == 58u8 && is_ascii_digit(t.byte(c1 + 1)) {
+        let file = slice_owned(t, 0, c1)
+        let after_colon = match (try t.find(": ")) {
+            .Ok(idx) => slice_owned(t, idx + 2, n)
+            .Err(NotFound { .. }) => ""
+        }
+        let rule = first_word(after_colon)
+        let clean_rule = if rule.ends_with(":") && rule.len() > 1 {
+            slice_owned(rule, 0, rule.len() - 1)
+        } else {
+            rule
+        }
+        return (file, clean_rule)
+    }
+    // Indented ESLint style: "  12:5  error  msg  rule-name"
+    if line.starts_with(" ") && !current_file.is_empty() {
+        let len_t = t.len()
+        let j = len_t
+        while j > 0 && !is_ascii_ws(t.byte(j - 1)) {
+            j -= 1
+        }
+        let last = slice_owned(t, j, len_t)
+        return (current_file.clone(), last)
+    }
+    if !current_file.is_empty() {
+        return (current_file.clone(), "")
+    }
+    ("other", "")
+}
+
+priv fn looks_like_eslint_file_header(line: str) -> bool {
+    if line.is_empty() || line.starts_with(" ") || line.starts_with("\t") {
+        return false
+    }
+    let t = line.trim()
+    (t.starts_with("/") || t.starts_with("./") || t.contains("/"))
+        && !t.contains(" ")
+        && !t.contains(": ")
+}
+
+priv fn incr_map_count(mut m: std.SecureMap<str, u64>, mut order: Vec<str>, key: str) {
+    if key.is_empty() {
+        return
+    }
+    match m.index_of_str_opt(key) {
+        .Some(idx) => {
+            m.with_value_mut(idx) { mut v => v += 1 }
+        }
+        .None => {
+            m.insert(key.clone(), 1u64)
+            order.push(key.clone())
+        }
+    }
+}
+
+priv fn handle_lint(lines: Vec<str>) -> Option<str> needs { std.sys.Random } {
+    if lines.len() < 25 {
+        return .None
+    }
+    let diags: Vec<str> = []
+    let diag_files: Vec<str> = []
+    let diag_rules: Vec<str> = []
+    let summaries: Vec<str> = []
+    let stripped_clean: u64 = 0
+    let current_file: str = ""
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        if is_lint_summary_line(line) {
+            summaries.push(line.clone())
+            continue
+        }
+        if is_lint_clean_or_progress(line) {
+            stripped_clean += 1
+            continue
+        }
+        if looks_like_eslint_file_header(line) {
+            current_file = t.clone()
+        }
+        let (fk, rk) = parse_lint_file_and_rule(line, current_file)
+        diags.push(line.clone())
+        diag_files.push(fk)
+        diag_rules.push(rk)
+    }
+
+    let total_diags = diags.len()
+    let cap: u64 = 35
+    if total_diags <= cap && stripped_clean == 0 {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.new()
+    if stripped_clean > 0 {
+        out.push_str("[stripped $stripped_clean clean/progress lines]\n")
+    }
+    let show = if total_diags < cap { total_diags } else { cap }
+    for i in 0..show {
+        out.push_str(diags[i])
+        out.push_str("\n")
+    }
+
+    if total_diags > cap {
+        let rem = total_diags - cap
+        let file_counts = new_str_u64_map()
+        let file_order: Vec<str> = []
+        let rule_counts = new_str_u64_map()
+        let rule_order: Vec<str> = []
+        for i in cap..total_diags {
+            incr_map_count(mut file_counts, mut file_order, diag_files[i])
+            incr_map_count(mut rule_counts, mut rule_order, diag_rules[i])
+        }
+        out.push_str("... (+$rem more diagnostics)\n")
+        if !file_order.is_empty() {
+            out.push_str("by file: ")
+            let max_f = if file_order.len() < 20 { file_order.len() } else { 20 }
+            for fi in 0..max_f {
+                if fi > 0 { out.push_str(", ") }
+                let f = file_order[fi]
+                let cnt = file_counts.get_cloned_str(f) ?? 0u64
+                out.push_str("$f ($cnt)")
+            }
+            if file_order.len() > max_f {
+                let extra = file_order.len() - max_f
+                out.push_str(", ... (+$extra more files)")
+            }
+            out.push_str("\n")
+        }
+        if !rule_order.is_empty() {
+            out.push_str("by rule: ")
+            let max_r = if rule_order.len() < 20 { rule_order.len() } else { 20 }
+            for ri in 0..max_r {
+                if ri > 0 { out.push_str(", ") }
+                let r = rule_order[ri]
+                let cnt = rule_counts.get_cloned_str(r) ?? 0u64
+                out.push_str("$r ($cnt)")
+            }
+            if rule_order.len() > max_r {
+                let extra = rule_order.len() - max_r
+                out.push_str(", ... (+$extra more rules)")
+            }
+            out.push_str("\n")
+        }
+    }
+
+    for si in 0..summaries.len() {
+        out.push_str(summaries[si])
+        out.push_str("\n")
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: list (docker ps/images, kubectl get, pip/npm/pnpm ls, cargo tree, gh lists)
+// ============================================================
+
+priv fn is_list_command(stage: StageInfo) -> bool {
+    let w = stage.cmd_word
+    let t = stage.tokens
+    if w == "docker" {
+        if tok_eq(t, 1u64, "ps") || tok_eq(t, 1u64, "images") {
+            return true
+        }
+        if tok_eq(t, 1u64, "container") && tok_eq(t, 2u64, "ls") {
+            return true
+        }
+    }
+    if w == "kubectl" && tok_eq(t, 1u64, "get") {
+        return true
+    }
+    if (w == "pip" || w == "pip3") && tok_eq(t, 1u64, "list") {
+        return true
+    }
+    if w == "uv" && tok_eq(t, 1u64, "pip") && tok_eq(t, 2u64, "list") {
+        return true
+    }
+    if (w == "npm" || w == "pnpm") && (tok_eq(t, 1u64, "ls") || tok_eq(t, 1u64, "list")) {
+        return true
+    }
+    if is_cargo_subcommand(stage, "tree") {
+        return true
+    }
+    if w == "gh" {
+        if (tok_eq(t, 1u64, "pr") || tok_eq(t, 1u64, "issue") || tok_eq(t, 1u64, "run"))
+            && tok_eq(t, 2u64, "list") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_separator_line(line: str) -> bool {
+    let t = line.trim()
+    if t.len() < 3 {
+        return false
+    }
+    if t.starts_with("---") || t.starts_with("===") {
+        return true
+    }
+    let has_dash = false
+    loop (i: u64 = 0) {
+        if i >= t.len() { break has_dash }
+        let b = t.byte(i)
+        if b == 45u8 || b == 61u8 {
+            has_dash = true
+        } else if b != 32u8 && b != 9u8 && b != 43u8 {
+            break false
+        }
+        continue(i + 1)
+    }
+}
+
+priv fn is_attention_row(line: str) -> bool {
+    line.contains("Error")
+        || line.contains("CrashLoop")
+        || line.contains("ImagePull")
+        || line.contains("Pending")
+        || line.contains("Evicted")
+        || line.contains("OOMKilled")
+        || line.contains("Exited (")
+        || line.contains("Unhealthy")
+        || line.contains("FAIL")
+        || line.contains("failed")
+        || line.contains("degraded")
+        || line.contains("Terminating")
+}
+
+priv fn handle_list(lines: Vec<str>) -> Option<str> {
+    if lines.len() < 35 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let data_start: u64 = 1
+    out.push_str(lines[0])
+    out.push_str("\n")
+    if lines.len() > 1 && is_separator_line(lines[1]) {
+        out.push_str(lines[1])
+        out.push_str("\n")
+        data_start = 2
+    }
+
+    let kept_normal: u64 = 0
+    let archived_rows: u64 = 0
+    let deferred_attention: Vec<str> = []
+
+    for i in data_start..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            continue
+        }
+        let attention = is_attention_row(line)
+        if kept_normal < 25 {
+            out.push_str(line)
+            out.push_str("\n")
+            if !attention {
+                kept_normal += 1
+            }
+        } else if attention {
+            deferred_attention.push(line.clone())
+        } else {
+            archived_rows += 1
+        }
+    }
+
+    if archived_rows == 0 {
+        return .None
+    }
+
+    for ai in 0..deferred_attention.len() {
+        out.push_str(deferred_attention[ai])
+        out.push_str("\n")
+    }
+    out.push_str("[... $archived_rows more rows archived]\n")
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Handler: tree
+// ============================================================
+
+priv fn looks_like_tree_output(lines: Vec<str>) -> bool {
+    if lines.len() < 45 {
+        return false
+    }
+    let box_lines: u64 = 0
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.contains("├──") || l.contains("└──") || l.contains("│") {
+            box_lines += 1
+        }
+    }
+    box_lines >= 25
+}
+
+priv fn parse_tree_line(line: str) -> (bool, u64, str) {
+    let n = line.len()
+    let pos: u64 = 0
+    let depth: u64 = 0
+    let p_pipe = "│   "
+    let p_space = "    "
+    let p_tee_sp = "├── "
+    let p_end_sp = "└── "
+    let p_tee = "├──"
+    let p_end = "└──"
+
+    while pos < n {
+        if starts_with_at(line, pos, p_pipe) {
+            depth += 1
+            pos += p_pipe.len()
+            continue
+        }
+        if starts_with_at(line, pos, p_space) {
+            depth += 1
+            pos += p_space.len()
+            continue
+        }
+        if starts_with_at(line, pos, p_tee_sp) {
+            depth += 1
+            pos += p_tee_sp.len()
+            let rest = slice_owned(line, pos, n)
+            return (true, depth, rest.trim().clone())
+        }
+        if starts_with_at(line, pos, p_end_sp) {
+            depth += 1
+            pos += p_end_sp.len()
+            let rest = slice_owned(line, pos, n)
+            return (true, depth, rest.trim().clone())
+        }
+        if starts_with_at(line, pos, p_tee) {
+            depth += 1
+            pos += p_tee.len()
+            let rest = slice_owned(line, pos, n)
+            return (true, depth, rest.trim().clone())
+        }
+        if starts_with_at(line, pos, p_end) {
+            depth += 1
+            pos += p_end.len()
+            let rest = slice_owned(line, pos, n)
+            return (true, depth, rest.trim().clone())
+        }
+        break
+    }
+    (false, 0u64, line.trim().clone())
+}
+
+priv fn is_tree_noise_dir_name(name: str) -> bool {
+    let clean = strip_trailing_slash(first_word(name))
+    clean == "node_modules"
+        || clean == ".git"
+        || clean == "target"
+        || clean == "dist"
+        || clean == "build"
+        || clean == ".venv"
+        || clean == "__pycache__"
+}
+
+priv fn handle_tree(lines: Vec<str>) -> Option<str> {
+    if lines.len() < 15 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let folded_total: u64 = 0
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i]
+        let (is_entry, depth, name) = parse_tree_line(line)
+        if !is_entry {
+            out.push_str(line)
+            out.push_str("\n")
+            i += 1
+            continue
+        }
+        if depth <= 2 {
+            out.push_str(line)
+            out.push_str("\n")
+            i += 1
+            if is_tree_noise_dir_name(name) {
+                let noise_count: u64 = 0
+                while i < n {
+                    let (sub_entry, sub_depth, _) = parse_tree_line(lines[i])
+                    if !sub_entry || sub_depth <= depth {
+                        break
+                    }
+                    noise_count += 1
+                    i += 1
+                }
+                if noise_count > 0 {
+                    out.push_str("    [... $noise_count nested entries]\n")
+                    folded_total += noise_count
+                }
+            }
+            continue
+        }
+        // depth >= 3: collapse this deep subtree run
+        let nested_count: u64 = 0
+        while i < n {
+            let (sub_entry, sub_depth, _) = parse_tree_line(lines[i])
+            if !sub_entry || sub_depth < 3 {
+                break
+            }
+            nested_count += 1
+            i += 1
+        }
+        if nested_count > 0 {
+            out.push_str("        [... $nested_count nested entries]\n")
+            folded_total += nested_count
+        }
+    }
+    if folded_total == 0 {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Fallback Handler: Repetitive log run-length folding
+// ============================================================
+
+priv fn handle_repetitive_logs(lines: Vec<str>) -> Option<str> {
+    let total = lines.len()
+    if total < 50 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < total {
+        let cur = lines[i]
+        let run: u64 = 1
+        while i + run < total && lines[i + run] == cur {
+            run += 1
+        }
+        out.push_str(cur)
+        if run > 1 {
+            out.push_str("  (x$run)")
+        }
+        out.push_str("\n")
+        kept += 1
+        i += run
+    }
+    if kept >= total {
+        return .None
+    }
+    let removed = total - kept
+    if removed < 10 || removed * 4 < total {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+// ============================================================
+// Entrypoint
+// ============================================================
+
+priv fn finalize_result(raw: str, handler: str, candidate: str) -> CompressResult {
+    let trimmed = if raw.len() > LARGE_RAW_THRESHOLD {
+        trim_preview_to_budget(candidate, MAX_LARGE_PREVIEW_BYTES, raw.len())
+    } else {
+        candidate.clone()
+    }
+    // Require >= 10% byte reduction.
+    if trimmed.len() * 10 > raw.len() * 9 {
+        return passthrough(raw)
+    }
+    CompressResult {
+        compressed: true
+        handler: handler.clone()
+        output: trimmed
+    }
+}
+
+priv fn looks_like_grep_output(lines: Vec<str>) -> bool {
+    if lines.len() < 25 {
+        return false
+    }
+    let hits: u64 = 0
+    let check = if lines.len() < 30 { lines.len() } else { 30 }
+    for i in 0..check {
+        if is_file_line_hit(lines[i]) {
+            hits += 1
+        }
+    }
+    hits >= 15
+}
+
+priv fn looks_like_git_log(lines: Vec<str>) -> bool {
+    if lines.len() < 15 {
+        return false
+    }
+    let c: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].starts_with("commit ") {
+            c += 1
+        }
+    }
+    c >= 5
+}
+
+priv fn looks_like_test_output(lines: Vec<str>) -> bool {
+    if lines.len() < 15 {
+        return false
+    }
+    let hits: u64 = 0
+    for i in 0..lines.len() {
+        if is_passing_test_noise(lines[i]) {
+            hits += 1
+        }
+    }
+    hits >= 5
+}
+
+pub fn compress_output(command: str, raw: str) -> CompressResult needs { std.sys.Random } {
+    let raw_len = raw.len()
+    // Byte-level skip gates
+    if raw_len < MIN_COMPRESS_BYTES || raw_len > MAX_COMPRESS_BYTES {
+        return passthrough(raw)
+    }
+    if std.bytes.find_byte_opt(raw, 0u8).is_some() {
+        return passthrough(raw)
+    }
+    if raw.contains("[Full output archived") {
+        return passthrough(raw)
+    }
+    if raw.contains("diff --git ") || raw.contains("@@ -") {
+        return passthrough(raw)
+    }
+
+    let ctx = parse_command_context(command)
+    // Token/stage-level command & pipe skip gates
+    if should_skip_context(ctx) {
+        return passthrough(raw)
+    }
+
+    let lines = split_lines_owned(raw)
+    let prod = ctx.producer_stage
+    let w = prod.cmd_word
+
+    // Build and lint handlers run before high-error-density skips so they can
+    // preserve ALL diagnostics verbatim while collapsing chatter/clean lines.
+    if is_build_command(prod) {
+        match handle_build(lines) {
+            .Some(out) => return finalize_result(raw, "build", out)
+            .None => {}
+        }
+    }
+    if is_lint_command(prod) {
+        match handle_lint(lines) {
+            .Some(out) => return finalize_result(raw, "lint", out)
+            .None => {}
+        }
+    }
+
+    // Error-density skip gate for all other commands (and fallback from build/lint)
+    if is_high_error_density(raw) {
+        return passthrough(raw)
+    }
+
+    // 1. git status
+    if is_git_subcommand(prod, "status") {
+        match handle_git_status(lines) {
+            .Some(out) => return finalize_result(raw, "git-status", out)
+            .None => {}
+        }
+    }
+    // 2. git log
+    if is_git_subcommand(prod, "log") || looks_like_git_log(lines) {
+        match handle_git_log(lines) {
+            .Some(out) => return finalize_result(raw, "git-log", out)
+            .None => {}
+        }
+    }
+    // 3. Test runners
+    if is_test_command(prod) || looks_like_test_output(lines) {
+        match handle_test_runner(lines) {
+            .Some(out) => return finalize_result(raw, "test", out)
+            .None => {}
+        }
+    }
+    // 4. grep / rg / ag / ack / git grep
+    if w == "grep"
+        || w == "rg"
+        || w == "ag"
+        || w == "ack"
+        || is_git_subcommand(prod, "grep")
+        || looks_like_grep_output(lines) {
+        match handle_grep(lines, prod.raw_text) {
+            .Some(out) => return finalize_result(raw, "grep", out)
+            .None => {}
+        }
+    }
+    // 5. find
+    if w == "find" {
+        match handle_find(lines, prod.raw_text) {
+            .Some(out) => return finalize_result(raw, "find", out)
+            .None => {}
+        }
+    }
+    // 6. ls -l
+    if w == "ls" {
+        match handle_ls(lines) {
+            .Some(out) => return finalize_result(raw, "ls", out)
+            .None => {}
+        }
+    }
+    // 7. list tables (docker, kubectl, pip/npm/pnpm ls, cargo tree, gh lists)
+    if is_list_command(prod) {
+        match handle_list(lines) {
+            .Some(out) => return finalize_result(raw, "list", out)
+            .None => {}
+        }
+    }
+    // 8. tree
+    if w == "tree" || looks_like_tree_output(lines) {
+        match handle_tree(lines) {
+            .Some(out) => return finalize_result(raw, "tree", out)
+            .None => {}
+        }
+    }
+    // 9. Repetitive log fallback
+    match handle_repetitive_logs(lines) {
+        .Some(out) => return finalize_result(raw, "repeat-fold", out)
+        .None => {}
+    }
+
+    passthrough(raw)
+}

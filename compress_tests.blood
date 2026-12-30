@@ -1,0 +1,632 @@
+namespace blood_bash_optimizer
+
+priv fn make_git_status_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("On branch main\n")
+    b.push_str("Changes to be committed:\n")
+    b.push_str("  (use \"git restore --staged <file>...\" to unstage)\n")
+    for i in 0..14u64 {
+        b.push_str("\tmodified:   src/staged_module_$i.txt\n")
+    }
+    b.push_str("\nChanges not staged for commit:\n")
+    b.push_str("  (use \"git add <file>...\" to update what will be committed)\n")
+    for i in 0..12u64 {
+        b.push_str("\tmodified:   src/dirty_module_$i.txt\n")
+    }
+    b.push_str("\nUnmerged paths:\n")
+    b.push_str("  (use \"git restore --staged <file>...\" to unstage)\n")
+    b.push_str("\tboth modified:   src/conflict_core.txt\n")
+    b.push_str("\nUntracked files:\n")
+    b.push_str("  (use \"git add <file>...\" to include in what will be committed)\n")
+    for i in 0..15u64 {
+        b.push_str("\ttmp/untracked_artifact_$i.log\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_git_log_fixture(count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..count {
+        b.push_str("commit 1234567890abcdef1234567890abcdef123456")
+        if i < 10 { b.push_str("0") }
+        b.push_u64(i)
+        b.push_str("\n")
+        b.push_str("Author: Synthetic Dev <dev$i@example.test>\n")
+        b.push_str("Date:   2026-12-30 00:0$i:00 +0000\n\n")
+        b.push_str("    chore: synthetic commit number $i for compression test\n\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_ls_fixture(count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("total 2048\n")
+    for i in 0..count {
+        b.push_str("-rw-r--r-- 1 owner group 12345 Dec 30 00:00 synthetic_file_item_$i.dat\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_grep_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for fi in 0..25u64 {
+        for li in 1..6u64 {
+            b.push_str("src/pkg_$fi/file.txt:$li:match_needle found in synthetic line $li with extra padding text\n")
+        }
+    }
+    for ni in 0..15u64 {
+        b.push_str("node_modules/fake_pkg/index.js:$ni:match_needle inside dependency bundle code\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_grep_with_unmatched_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("warning: skipped binary file assets/logo.png\n")
+    for fi in 0..10u64 {
+        for li in 1..6u64 {
+            b.push_str("src/mod_$fi/app.blood:$li:let needle_hit_$li = compute_value($fi) + extra_padding_here\n")
+        }
+    }
+    b.push_str("Binary file dist/bundle.bin matches\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_find_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..4u64 {
+        b.push_str("./small_dir/item_$i.txt\n")
+    }
+    for i in 0..20u64 {
+        b.push_str("./large_dir/generated_entry_$i.txt\n")
+    }
+    for i in 0..25u64 {
+        b.push_str("./node_modules/dep/chunk_$i.js\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_cargo_test_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("running 25 tests\n")
+    for i in 0..24u64 {
+        b.push_str("test module_a::case_number_$i ... ok\n")
+    }
+    b.push_str("test module_b::case_fail ... FAILED\n\n")
+    b.push_str("failures:\n\n---- module_b::case_fail stdout ----\nassertion left == right failed\n")
+    b.push_str("test result: FAILED. 24 passed; 1 failed; 0 ignored\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_blood_test_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..20u64 {
+        b.push_str("  ok compress_case_$i (1ms)\n")
+    }
+    b.push_str("  FAIL parser_edge_case: expected 42 got 41\n")
+    b.push_str("20 passed, 1 failed\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_bun_test_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bun test v1.1.0\n")
+    for i in 0..22u64 {
+        b.push_str("(pass) suite > handles synthetic input case $i [0.5ms]\n")
+    }
+    b.push_str("(fail) suite > rejects bad payload [1.2ms]\n")
+    b.push_str("expect(received).toBe(expected)\n")
+    b.push_str(" 22 pass\n 1 fail\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_cargo_build_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..12u64 {
+        b.push_str("   Compiling dep_crate_$i v0.1.$i\n")
+    }
+    b.push_str("warning: unused variable `temp_count`\n")
+    b.push_str("  --> src/lib.rs:42:9\n")
+    b.push_str("   |\n")
+    b.push_str("42 |     let temp_count = 0;\n")
+    b.push_str("   |         ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore\n")
+    for i in 12..22u64 {
+        b.push_str("   Compiling dep_crate_$i v0.1.$i\n")
+    }
+    b.push_str("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4.21s\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_make_build_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..18u64 {
+        b.push_str("make[$i]: Entering directory '/workspace/sub_$i'\n")
+    }
+    b.push_str("error: undefined reference to `missing_symbol'\n")
+    for i in 0..6u64 {
+        b.push_str("make[$i]: Leaving directory '/workspace/sub_$i'\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_pip_install_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..14u64 {
+        b.push_str("Requirement already satisfied: pkg-alpha-$i>=1.0 in /usr/lib/python3/site-packages\n")
+    }
+    for i in 0..8u64 {
+        b.push_str("Collecting pkg-beta-$i\n")
+        b.push_str("  Using cached pkg_beta_$i-1.0.0.whl\n")
+    }
+    b.push_str("Successfully installed pkg-beta-0 pkg-beta-1\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_ruff_lint_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..25u64 {
+        b.push_str("src/module_a.py:$i:1: F401 `unused_import_$i` imported but unused in synthetic module\n")
+    }
+    for i in 0..25u64 {
+        b.push_str("src/module_b.py:$i:10: E501 Line too long (120 > 88 characters) in synthetic module\n")
+    }
+    b.push_str("Found 50 errors.\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_eslint_lint_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("src/components/Panel.tsx\n")
+    for i in 1..42u64 {
+        b.push_str("  $i:5  warning  Unexpected any. Specify a different type  @typescript-eslint/no-explicit-any\n")
+    }
+    b.push_str("\n✖ 41 problems (0 errors, 41 warnings)\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_mypy_lint_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..12u64 {
+        b.push_str("Checking src/clean_$i.py\n")
+    }
+    for i in 0..38u64 {
+        b.push_str("src/service.py:$i: error: Incompatible types in assignment [assignment]\n")
+    }
+    b.push_str("Found 38 errors in 1 file (checked 13 source files)\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_tree_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(".\n")
+    b.push_str("├── src\n")
+    b.push_str("│   ├── core\n")
+    for i in 0..15u64 {
+        b.push_str("│   │   ├── leaf_$i.blood\n")
+    }
+    b.push_str("│   └── util\n")
+    for i in 0..10u64 {
+        b.push_str("│       └── helper_$i.blood\n")
+    }
+    b.push_str("├── node_modules\n")
+    for i in 0..20u64 {
+        b.push_str("│   ├── pkg_$i\n")
+        b.push_str("│   │   └── index.js\n")
+    }
+    b.push_str("└── README.md\n")
+    b.push_str("\n24 directories, 46 files\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_kubectl_pods_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("NAME                                READY   STATUS             RESTARTS   AGE\n")
+    for i in 0..32u64 {
+        b.push_str("web-frontend-7d9c-$i               1/1     Running            0          12d\n")
+    }
+    b.push_str("worker-broken-9f2a-crash            0/1     CrashLoopBackOff   14         3h\n")
+    for i in 32..38u64 {
+        b.push_str("web-frontend-7d9c-$i               1/1     Running            0          12d\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_docker_ps_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("CONTAINER ID   IMAGE          STATUS         NAMES\n")
+    for i in 0..38u64 {
+        b.push_str("a1b2c3d4e5$i   nginx:latest   Up 4 hours     svc_$i\n")
+    }
+    b.push_str("deadbeef9999   worker:1.0     Exited (137)   worker_oom\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_pip_list_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Package                Version\n")
+    b.push_str("---------------------- -------\n")
+    for i in 0..40u64 {
+        b.push_str("synthetic-package-$i   1.0.$i\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_gh_pr_list_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("ID   TITLE                              BRANCH           STATUS\n")
+    for i in 0..38u64 {
+        b.push_str("#$i  feat: synthetic pull request $i    feat/pr-$i       OPEN\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn make_repeat_log_fixture() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("INFO starting synthetic worker loop\n")
+    for _ in 0..55u64 {
+        b.push_str("INFO heartbeat status=healthy queue_depth=0\n")
+    }
+    b.push_str("INFO shutting down cleanly\n")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "compress git status surfaces conflicts first and caps sections" {
+    provide { std.sys.Host } {
+        let raw = make_git_status_fixture()
+        let res = compress_output("git status", raw)
+        assert res.compressed
+        assert res.handler == "git-status"
+        let u_idx = res.output.find("unmerged")?
+        let s_idx = res.output.find("staged")?
+        assert u_idx < s_idx
+        assert res.output.contains("src/conflict_core.txt")
+        assert res.output.contains("(+4 more)")
+        assert res.output.contains("(+5 more)")
+        assert res.output.len() * 10 <= raw.len() * 9
+    }
+}
+
+test "compress git log compacts multi-line commits" {
+    provide { std.sys.Host } {
+        let raw = make_git_log_fixture(8)
+        let res = compress_output("git log", raw)
+        assert res.compressed
+        assert res.handler == "git-log"
+        assert res.output.contains("12345678")
+        assert res.output.contains("Synthetic Dev")
+        assert res.output.contains(" | chore: synthetic commit number 0")
+    }
+}
+
+test "compress ls keeps first 40 lines and summarizes remainder" {
+    provide { std.sys.Host } {
+        let raw = make_ls_fixture(65)
+        let res = compress_output("ls -la", raw)
+        assert res.compressed
+        assert res.handler == "ls"
+        assert res.output.contains("synthetic_file_item_0.dat")
+        assert res.output.contains("(+26 more entries):")
+        assert res.output.contains("synthetic_file_item_64.dat")
+    }
+}
+
+test "compress grep groups by file and folds noise dirs" {
+    provide { std.sys.Host } {
+        let raw = make_grep_fixture()
+        let res = compress_output("rg match_needle", raw)
+        assert res.compressed
+        assert res.handler == "grep"
+        assert res.output.contains("src/pkg_0/file.txt (5):")
+        assert res.output.contains("[folded noise: node_modules/")
+        assert res.output.contains("Remaining files (5):")
+        assert res.output.contains("src/pkg_24/file.txt (5 hits)")
+    }
+}
+
+test "compress grep keeps noise dir when explicitly named in command" {
+    provide { std.sys.Host } {
+        let raw = make_grep_fixture()
+        let res = compress_output("rg match_needle node_modules", raw)
+        assert res.compressed
+        assert !res.output.contains("[folded noise: node_modules/")
+    }
+}
+
+test "compress git grep emits unmatched lines" {
+    provide { std.sys.Host } {
+        let raw = make_grep_with_unmatched_fixture()
+        let res = compress_output("git grep -n needle_hit", raw)
+        assert res.compressed
+        assert res.handler == "grep"
+        assert res.output.contains("[unmatched lines]")
+        assert res.output.contains("warning: skipped binary file assets/logo.png")
+        assert res.output.contains("Binary file dist/bundle.bin matches")
+    }
+}
+
+test "compress find keeps small dirs and summarizes large and noise dirs" {
+    provide { std.sys.Host } {
+        let raw = make_find_fixture()
+        let res = compress_output("find .", raw)
+        assert res.compressed
+        assert res.handler == "find"
+        assert res.output.contains("./small_dir/item_0.txt")
+        assert res.output.contains("./large_dir/ (20 entries; sample:")
+        assert res.output.contains("./node_modules/dep/ (25 entries; sample:")
+    }
+}
+
+test "compress test runner strips passing lines and preserves failures" {
+    provide { std.sys.Host } {
+        let raw = make_cargo_test_fixture()
+        let res = compress_output("cargo test", raw)
+        assert res.compressed
+        assert res.handler == "test"
+        assert !res.output.contains("test module_a::case_number_0 ... ok")
+        assert res.output.contains("module_b::case_fail ... FAILED")
+        assert res.output.contains("assertion left == right failed")
+        assert res.output.contains("[stripped 24 passing/running test lines]")
+    }
+}
+
+test "compress blood test and bun test strip passing lines and keep failures" {
+    provide { std.sys.Host } {
+        let blood_raw = make_blood_test_fixture()
+        let blood_res = compress_output("blood test", blood_raw)
+        assert blood_res.compressed
+        assert blood_res.handler == "test"
+        assert !blood_res.output.contains("ok compress_case_0")
+        assert blood_res.output.contains("FAIL parser_edge_case: expected 42 got 41")
+        assert blood_res.output.contains("[stripped 20 passing/running test lines]")
+
+        let bun_raw = make_bun_test_fixture()
+        let bun_res = compress_output("bun test", bun_raw)
+        assert bun_res.compressed
+        assert bun_res.handler == "test"
+        assert !bun_res.output.contains("(pass) suite > handles synthetic input case 0")
+        assert bun_res.output.contains("(fail) suite > rejects bad payload")
+        assert bun_res.output.contains("expect(received).toBe(expected)")
+        assert bun_res.output.contains("[stripped 22 passing/running test lines]")
+    }
+}
+
+test "compress chained commands, redirects, wrappers, and neutral pipes" {
+    provide { std.sys.Host } {
+        let status_raw = make_git_status_fixture()
+        let r1 = compress_output("cd /app && git status", status_raw)
+        assert r1.compressed
+        assert r1.handler == "git-status"
+
+        let r2 = compress_output("false || git status", status_raw)
+        assert r2.compressed
+        assert r2.handler == "git-status"
+
+        let r3 = compress_output("cd \"/tmp/head -n/\" && git status", status_raw)
+        assert r3.compressed
+        assert r3.handler == "git-status"
+
+        let r4 = compress_output("cd /tmp/head -n/ && git status", status_raw)
+        assert r4.compressed
+        assert r4.handler == "git-status"
+
+        let test_raw = make_cargo_test_fixture()
+        let r5 = compress_output("cargo test 2>&1", test_raw)
+        assert r5.compressed
+        assert r5.handler == "test"
+
+        let r6 = compress_output("RUST_LOG=debug timeout 30 pytest 2>&1", test_raw)
+        assert r6.compressed
+        assert r6.handler == "test"
+
+        let r7 = compress_output("echo \"--json\" && cargo test", test_raw)
+        assert r7.compressed
+        assert r7.handler == "test"
+
+        let grep_raw = make_grep_fixture()
+        let r8 = compress_output("git grep -n match_needle | sort | uniq", grep_raw)
+        assert r8.compressed
+        assert r8.handler == "grep"
+    }
+}
+
+test "compress build handler collapses chatter and keeps diagnostics verbatim" {
+    provide { std.sys.Host } {
+        let cargo_raw = make_cargo_build_fixture()
+        let cargo_res = compress_output("cargo build", cargo_raw)
+        assert cargo_res.compressed
+        assert cargo_res.handler == "build"
+        assert cargo_res.output.contains("[collapsed 12 build progress lines]")
+        assert cargo_res.output.contains("[collapsed 10 build progress lines]")
+        assert cargo_res.output.contains("warning: unused variable `temp_count`")
+        assert cargo_res.output.contains("--> src/lib.rs:42:9")
+        assert cargo_res.output.contains("Finished `dev` profile")
+
+        let make_raw = make_make_build_fixture()
+        let make_res = compress_output("make -j4", make_raw)
+        assert make_res.compressed
+        assert make_res.handler == "build"
+        assert make_res.output.contains("error: undefined reference to `missing_symbol'")
+        assert make_res.output.contains("[collapsed 18 build progress lines]")
+
+        let pip_raw = make_pip_install_fixture()
+        let pip_res = compress_output("pip install foo", pip_raw)
+        assert pip_res.compressed
+        assert pip_res.handler == "build"
+        assert pip_res.output.contains("Successfully installed pkg-beta-0 pkg-beta-1")
+    }
+}
+
+test "compress lint handler groups remaining diagnostics and keeps summaries" {
+    provide { std.sys.Host } {
+        let ruff_raw = make_ruff_lint_fixture()
+        let ruff_res = compress_output("ruff check .", ruff_raw)
+        assert ruff_res.compressed
+        assert ruff_res.handler == "lint"
+        assert ruff_res.output.contains("(+15 more diagnostics)")
+        assert ruff_res.output.contains("by file: src/module_b.py (15)")
+        assert ruff_res.output.contains("by rule: E501 (15)")
+        assert ruff_res.output.contains("Found 50 errors.")
+
+        let eslint_raw = make_eslint_lint_fixture()
+        let eslint_res = compress_output("eslint src", eslint_raw)
+        assert eslint_res.compressed
+        assert eslint_res.handler == "lint"
+        assert eslint_res.output.contains("(+7 more diagnostics)")
+        assert eslint_res.output.contains("src/components/Panel.tsx")
+        assert eslint_res.output.contains("41 problems (0 errors, 41 warnings)")
+
+        let mypy_raw = make_mypy_lint_fixture()
+        let mypy_res = compress_output("mypy src", mypy_raw)
+        assert mypy_res.compressed
+        assert mypy_res.handler == "lint"
+        assert mypy_res.output.contains("[stripped 12 clean/progress lines]")
+        assert mypy_res.output.contains("Found 38 errors in 1 file")
+    }
+}
+
+test "compress tree handler folds noise dirs and collapses depth >= 3" {
+    provide { std.sys.Host } {
+        let raw = make_tree_fixture()
+        let res = compress_output("tree", raw)
+        assert res.compressed
+        assert res.handler == "tree"
+        assert res.output.contains("├── src")
+        assert res.output.contains("│   ├── core")
+        assert !res.output.contains("leaf_0.blood")
+        assert res.output.contains("[... 15 nested entries]")
+        assert res.output.contains("├── node_modules")
+        assert !res.output.contains("index.js")
+        assert res.output.contains("24 directories, 46 files")
+    }
+}
+
+test "compress list handler keeps headers, unhealthy rows past 25, and archives remainder" {
+    provide { std.sys.Host } {
+        let pods_raw = make_kubectl_pods_fixture()
+        let pods_res = compress_output("kubectl get pods", pods_raw)
+        assert pods_res.compressed
+        assert pods_res.handler == "list"
+        assert pods_res.output.contains("NAME")
+        assert pods_res.output.contains("CrashLoopBackOff")
+        assert pods_res.output.contains("worker-broken-9f2a-crash")
+        assert pods_res.output.contains("more rows archived]")
+
+        let docker_raw = make_docker_ps_fixture()
+        let docker_res = compress_output("docker ps -a", docker_raw)
+        assert docker_res.compressed
+        assert docker_res.handler == "list"
+        assert docker_res.output.contains("CONTAINER ID")
+        assert docker_res.output.contains("Exited (137)")
+        assert docker_res.output.contains("worker_oom")
+
+        let pip_raw = make_pip_list_fixture()
+        let pip_res = compress_output("pip list", pip_raw)
+        assert pip_res.compressed
+        assert pip_res.handler == "list"
+        assert pip_res.output.contains("---------------------- -------")
+        assert pip_res.output.contains("[... 15 more rows archived]")
+
+        let gh_raw = make_gh_pr_list_fixture()
+        let gh_res = compress_output("gh pr list", gh_raw)
+        assert gh_res.compressed
+        assert gh_res.handler == "list"
+        assert gh_res.output.contains("[... 13 more rows archived]")
+    }
+}
+
+test "compress repetitive log fallback run-length folds duplicates" {
+    provide { std.sys.Host } {
+        let raw = make_repeat_log_fixture()
+        let res = compress_output("tail app.log", raw)
+        assert res.compressed
+        assert res.handler == "repeat-fold"
+        assert res.output.contains("(x55)")
+    }
+}
+
+test "skip gates pass through short, nul, archived, diff, and empty inputs" {
+    provide { std.sys.Host } {
+        assert !compress_output("ls -la", "").compressed
+        assert !compress_output("ls -la", "tiny output").compressed
+
+        let with_nul = "${make_repeat_log_fixture()}\0tail"
+        assert !compress_output("cat log", with_nul).compressed
+
+        let already = "${make_repeat_log_fixture()}\n[Full output archived (1000 -> 100 bytes, repeat-fold)]"
+        assert !compress_output("cat log", already).compressed
+
+        let diff_txt = "diff --git a/x b/x\n@@ -1,3 +1,3 @@\n${make_repeat_log_fixture()}"
+        assert !compress_output("git show", diff_txt).compressed
+    }
+}
+
+test "skip gates respect command flags, pipe limiters, and self invocations" {
+    provide { std.sys.Host } {
+        let raw = make_ls_fixture(60)
+        assert !compress_output("ls -la | head -n 60", raw).compressed
+        assert !compress_output("ls -la | tail -n 60", raw).compressed
+        assert !compress_output("ls -la | wc -l", raw).compressed
+        assert !compress_output("git grep foo | head -n 20", make_grep_fixture()).compressed
+        assert !compress_output("kubectl get pods | jq .", make_kubectl_pods_fixture()).compressed
+        assert !compress_output("sed -n '1,60p' foo", raw).compressed
+        assert !compress_output("tool --json", raw).compressed
+        assert !compress_output("git status --porcelain", make_git_status_fixture()).compressed
+        assert !compress_output("git status -s", make_git_status_fixture()).compressed
+        assert !compress_output("git status --short", make_git_status_fixture()).compressed
+        assert !compress_output("git log --oneline", make_git_log_fixture(8)).compressed
+        assert !compress_output("git log -p", make_git_log_fixture(8)).compressed
+        assert !compress_output("find . -print0", make_find_fixture()).compressed
+        assert !compress_output("find . -exec echo {} ;", make_find_fixture()).compressed
+        assert !compress_output("blood-bash-optimizer expand abcdef", raw).compressed
+        assert !compress_output("blood_bash_optimizer stats", raw).compressed
+    }
+}
+
+test "error density skip triggers on errors but exempts grep hits" {
+    provide { std.sys.Host } {
+        let b = std.bytes.Bytes.new()
+        for i in 0..20u64 {
+            b.push_str("error: synthetic failure number $i\n")
+        }
+        for i in 0..35u64 {
+            b.push_str("INFO normal log line $i with repeated content\n")
+        }
+        let err_raw = std.bytes.Bytes.into_str_lossy(move b)
+        assert !compress_output("run-job", err_raw).compressed
+
+        let g = std.bytes.Bytes.new()
+        for i in 0..30u64 {
+            g.push_str("src/errors.txt:$i:error: synthetic matched token inside source file\n")
+        }
+        let grep_raw = std.bytes.Bytes.into_str_lossy(move g)
+        assert compress_output("rg error:", grep_raw).compressed
+    }
+}
+
+test "large output trims preview under budget on UTF-8 boundaries" {
+    provide { std.sys.Host } {
+        let b = std.bytes.Bytes.new()
+        for fi in 0..120u64 {
+            for li in 1..6u64 {
+                b.push_str("src/uni_$fi/mod.txt:$li:héllo wörld 日本語 token_$li padding_padding_padding_padding_padding\n")
+            }
+        }
+        let raw = std.bytes.Bytes.into_str_lossy(move b)
+        assert raw.len() > LARGE_RAW_THRESHOLD
+        let res = compress_output("rg token", raw)
+        assert res.compressed
+        assert res.output.len() <= MAX_LARGE_PREVIEW_BYTES
+    }
+}
+
+test "huge single line never traps" {
+    provide { std.sys.Host } {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..2000u64 {
+            b.push_str("éabcdefghij")
+        }
+        let raw = std.bytes.Bytes.into_str_lossy(move b)
+        let trimmed = trim_preview_to_budget(raw, 200, raw.len())
+        assert trimmed.len() <= 200
+    }
+}

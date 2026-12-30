@@ -1,0 +1,552 @@
+namespace blood_bash_optimizer
+
+pub const VERSION: str = "blood-bash-optimizer 0.1.0 (blood 0.0.21)"
+
+priv fn build_8kb_payload(worker_id: str, seq: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8400)
+    b.push_str("worker=")
+    b.push_str(worker_id)
+    b.push_str(" seq=")
+    b.push_u64(seq)
+    b.push_str("\n")
+    let i: u64 = 0
+    while b.len() < 8192 {
+        b.push_str("[log] 2026-12-30T00:00:00Z worker=")
+        b.push_str(worker_id)
+        b.push_str(" iter=")
+        b.push_u64(i)
+        b.push_str(" seq=")
+        b.push_u64(seq)
+        b.push_str(" status=ok payload=abcdefghijklmnopqrstuvwxyz0123456789\n")
+        i += 1
+    }
+    b.truncate(8192)
+    b
+}
+
+priv fn write_err_line(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn write_out_bytes(bytes: [u8]) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(bytes) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+            false
+        }
+    }
+}
+
+priv fn write_out_str(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stdout write error")
+            false
+        }
+    }
+}
+
+priv fn run_stress_write(
+    db_path: str,
+    worker_id: str,
+    count: u64,
+    with_retry: bool,
+    use_immediate_tx: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ok_count: u64 = 0
+    let err_count: u64 = 0
+    let busy_count: u64 = 0
+    let total_retries: u64 = 0
+    let times_ms: Vec<u64> = []
+    let total_timer = std.time.Timer.start()
+
+    for seq in 0..count {
+        let payload = build_8kb_payload(worker_id, seq)
+        let now_s = unix_now_secs()
+        let cmd = "spike-cmd worker=$worker_id seq=$seq"
+        let t0 = std.time.Timer.start()
+        let retries: u64 = 0
+        let res: Result<StoredOutput, ArchiveError> = if with_retry {
+            try {
+                .Ok(store_output_with_retry(db_path, "sess-$worker_id", cmd, payload.view_of(), now_s, use_immediate_tx, 20, mut retries)?)
+            } catch {
+                e => .Err(e)
+            }
+        } else {
+            try {
+                let db = open_db(db_path, DEFAULT_BUSY_TIMEOUT_MS)?
+                defer bsqlite.Database.close(move db)
+                .Ok(store_output_on_db(mut db, "sess-$worker_id", cmd, payload.view_of(), now_s, use_immediate_tx)?)
+            } catch {
+                e => .Err(e)
+            }
+        }
+        let elapsed_ms = t0.elapsed_ms()
+        total_retries += retries
+        match res {
+            .Ok(_) => {
+                ok_count += 1
+                times_ms.push(elapsed_ms)
+            }
+            .Err(e) => {
+                err_count += 1
+                if is_busy_error(e) {
+                    busy_count += 1
+                }
+                let etxt = archive_error_text(e)
+                write_err_line("ERR worker=$worker_id seq=$seq busy=${is_busy_error(e)} msg=$etxt")
+            }
+        }
+    }
+
+    let total_ms = total_timer.elapsed_ms()
+    let mode_str = if with_retry { "retry" } else { "noretry" }
+    let line = "WORKER=$worker_id mode=$mode_str imm=$use_immediate_tx ok=$ok_count err=$err_count busy=$busy_count retries=$total_retries total_ms=$total_ms times_ms="
+    let out = std.bytes.Bytes.new()
+    out.push_str(line)
+    for idx in 0..times_ms.len() {
+        if idx > 0 { out.push_str(",") }
+        out.push_u64(times_ms[idx])
+    }
+    out.push_str("\n")
+    write_out_bytes(out.view_of())
+    if err_count > 0 { 1 } else { 0 }
+}
+
+priv fn parse_line_range(spec: str) -> Option<(u64, u64)> {
+    let t = spec.trim()
+    if t.is_empty() {
+        return .None
+    }
+    match (try t.find(":")) {
+        .Ok(idx) => {
+            let a_v: view str = t[0..idx]
+            let b_v: view str = t[idx + 1..t.len()]
+            let start: u64 = if a_v.trim().is_empty() {
+                1u64
+            } else {
+                std.num.parse_u64(a_v.trim()) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .None
+                }
+            }
+            let end: u64 = if b_v.trim().is_empty() {
+                std.u64.MAX
+            } else {
+                std.num.parse_u64(b_v.trim()) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => return .None
+                }
+            }
+            .Some((if start == 0 { 1u64 } else { start }, end))
+        }
+        .Err(NotFound { .. }) => {
+            let n = std.num.parse_u64(t) catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .None
+            }
+            let s = if n == 0 { 1u64 } else { n }
+            .Some((s, s))
+        }
+    }
+}
+
+priv fn filter_lines(text: str, from_line: u64, to_line: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n = text.len()
+    let line_no: u64 = 0
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line_no += 1
+        if line_no >= from_line && line_no <= to_line {
+            let lv: view str = text[start..end]
+            out.push_str(lv)
+            out.push_str("\n")
+        }
+        if line_no > to_line {
+            break
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn filter_match(text: str, pattern: str) -> str {
+    let matcher_opt: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pattern, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let n = text.len()
+    let line_no: u64 = 0
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        line_no += 1
+        let lv: view str = text[start..end]
+        let matched = match matcher_opt {
+            .Some(m) => m.is_match_bytes_at(lv, 0)
+            .None => lv.contains(pattern)
+        }
+        if matched {
+            out.push_u64(line_no)
+            out.push_str(": ")
+            out.push_str(lv)
+            out.push_str("\n")
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn run_expand(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let db_path = default_db_path()
+    let id: str = ""
+    let do_list = false
+    let limit: i64 = 20
+    let lines_spec: str = ""
+    let has_chars = false
+    let chars_cap: u64 = 0
+    let match_pat: str = ""
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--list" {
+            do_list = true
+        } else if a == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 1
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = std.num.parse_i64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_err_line("invalid --limit: ${args[i + 1]}")
+                    return 2
+                }
+            }
+            i += 1
+        } else if a == "--lines" && i + 1 < args.len() {
+            lines_spec = args[i + 1].clone()
+            i += 1
+        } else if a == "--chars" && i + 1 < args.len() {
+            chars_cap = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_err_line("invalid --chars: ${args[i + 1]}")
+                    return 2
+                }
+            }
+            has_chars = true
+            i += 1
+        } else if a == "--match" && i + 1 < args.len() {
+            match_pat = args[i + 1].clone()
+            i += 1
+        } else if id.is_empty() && !a.starts_with("-") {
+            id = a.clone()
+        } else {
+            write_err_line("unknown expand arg: $a")
+            return 2
+        }
+        i += 1
+    }
+
+    if do_list {
+        let entries = list_outputs(db_path, limit) catch {
+            e => {
+                write_err_line("expand --list error: ${archive_error_text(e)}")
+                return 1
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        for idx in 0..entries.len() {
+            let e = entries[idx]
+            out.push_str(e.id)
+            out.push_str("  ")
+            out.push_i64(e.raw_bytes)
+            out.push_str("->")
+            out.push_i64(e.compressed_bytes)
+            out.push_str("B  ")
+            out.push_i64(e.created_at)
+            out.push_str("  ")
+            out.push_str(e.command)
+            out.push_str("\n")
+        }
+        write_out_bytes(out.view_of())
+        return 0
+    }
+
+    if id.is_empty() {
+        write_err_line("usage: blood-bash-optimizer expand <id> [--lines A:B] [--chars N] [--match PATTERN] [--db PATH] | --list")
+        return 2
+    }
+
+    let loaded_opt = load_output(db_path, id) catch {
+        e => {
+            write_err_line("expand error: ${archive_error_text(e)}")
+            return 1
+        }
+    }
+    let .Some(bytes) = loaded_opt else {
+        write_err_line("not found: $id")
+        return 1
+    }
+
+    if lines_spec.is_empty() && !has_chars && match_pat.is_empty() {
+        write_out_bytes(bytes.view_of())
+        return 0
+    }
+
+    let text = std.bytes.Bytes.into_str_lossy(move bytes)
+    if !lines_spec.is_empty() {
+        match parse_line_range(lines_spec) {
+            .Some((a, b)) => { text = filter_lines(text, a, b) }
+            .None => {
+                write_err_line("invalid --lines range: $lines_spec")
+                return 2
+            }
+        }
+    }
+    if !match_pat.is_empty() {
+        text = filter_match(text, match_pat)
+    }
+    if has_chars && text.len() > chars_cap {
+        let cut = std.text.floor_char_boundary(text, chars_cap)
+        let v: view str = text[0..cut]
+        text = v.to_owned()
+    }
+    write_out_str(text)
+    0
+}
+
+priv fn run_prune(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let db_path = default_db_path()
+    let max_age_secs: i64 = 7 * 86_400
+    let max_rows: i64 = 1_000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 1
+        } else if a == "--max-age-secs" && i + 1 < args.len() {
+            max_age_secs = std.num.parse_i64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_err_line("invalid --max-age-secs: ${args[i + 1]}")
+                    return 2
+                }
+            }
+            i += 1
+        } else if a == "--max-rows" && i + 1 < args.len() {
+            max_rows = std.num.parse_i64(args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    write_err_line("invalid --max-rows: ${args[i + 1]}")
+                    return 2
+                }
+            }
+            i += 1
+        } else {
+            write_err_line("unknown prune arg: $a")
+            return 2
+        }
+        i += 1
+    }
+    let deleted = prune_old(db_path, max_age_secs, max_rows, unix_now_secs()) catch {
+        e => {
+            write_err_line("prune error: ${archive_error_text(e)}")
+            return 1
+        }
+    }
+    write_out_str("pruned $deleted entries\n")
+    0
+}
+
+priv fn env_i64_or(name: str, fallback: i64) -> i64 needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() {
+                fallback
+            } else {
+                std.num.parse_i64(trimmed) catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fallback
+                }
+            }
+        }
+        .None => fallback
+    }
+}
+
+priv fn prune_policy_from_env() -> PrunePolicy needs { std.sys.Env } {
+    let base = default_prune_policy()
+    PrunePolicy {
+        interval_secs: env_i64_or("BBO_PRUNE_INTERVAL_SECS", base.interval_secs)
+        max_age_secs: env_i64_or("BBO_MAX_AGE_SECS", base.max_age_secs)
+        max_rows: env_i64_or("BBO_MAX_ROWS", base.max_rows)
+    }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let txt = "usage: blood-bash-optimizer <command> [args]\n\n"
+    let b = std.bytes.Bytes.new()
+    b.push_str(txt)
+    b.push_str("commands:\n")
+    b.push_str("  hook\n")
+    b.push_str("      Run PostToolUse Bash compressor hook (reads JSON on stdin, fails open).\n")
+    b.push_str("  expand <id> [--lines A:B] [--chars N] [--match PATTERN] [--list] [--limit N] [--db PATH]\n")
+    b.push_str("      Read or list archived command outputs.\n")
+    b.push_str("  prune [--max-age-secs N] [--max-rows N] [--db PATH]\n")
+    b.push_str("      Delete expired or excess archive entries.\n")
+    b.push_str("  stats [--db PATH]\n")
+    b.push_str("      Show archive entry count, sizes, savings, and last prune timestamp.\n")
+    b.push_str("  version\n")
+    b.push_str("      Print version information.\n")
+    b.push_str("  help, -h, --help\n")
+    b.push_str("      Print this help message.\n\n")
+    b.push_str("environment variables:\n")
+    b.push_str("  BBO_DB_PATH              Override archive SQLite database path.\n")
+    b.push_str("  BBO_SELF_CMD             Command path printed in archive footer instructions.\n")
+    b.push_str("  BBO_PRUNE_INTERVAL_SECS  Minimum seconds between automatic prunes (<= 0 disables).\n")
+    b.push_str("  BBO_MAX_AGE_SECS         Maximum entry age in seconds for auto-prune.\n")
+    b.push_str("  BBO_MAX_ROWS             Maximum archived entries retained by auto-prune.\n")
+    write_out_bytes(b.view_of())
+}
+
+priv fn run_stats(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let db_path = default_db_path()
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--db" && i + 1 < args.len() {
+            db_path = args[i + 1].clone()
+            i += 1
+        } else {
+            write_err_line("unknown stats arg: $a")
+            return 2
+        }
+        i += 1
+    }
+    let st = archive_stats(db_path) catch {
+        e => {
+            write_err_line("stats error: ${archive_error_text(e)}")
+            return 1
+        }
+    }
+    let pct: i64 = if st.total_raw_bytes > 0 {
+        let saved: i64 = if st.total_raw_bytes > st.total_compressed_bytes {
+            st.total_raw_bytes - st.total_compressed_bytes
+        } else {
+            0
+        }
+        if saved <= std.i64.MAX / 100 {
+            (saved * 100) / st.total_raw_bytes
+        } else {
+            (saved / st.total_raw_bytes) * 100
+        }
+    } else {
+        0
+    }
+    write_out_str("db: $db_path\nentries: ${st.count}\nraw_bytes: ${st.total_raw_bytes}\ncompressed_bytes: ${st.total_compressed_bytes}\nsavings_pct: $pct%\ndb_bytes: ${st.db_bytes}\nlast_prune_at: ${st.last_prune_at}\n")
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    // Ignore SIGPIPE so write_out_or_broken_pipe returns EPIPE (false) instead of terminating with signal 13.
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    if args.len() == 0 {
+        write_err_line("usage: blood-bash-optimizer <hook|expand|prune|stats|version|help> ...")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        print_help()
+        return 0
+    }
+    if cmd == "version" {
+        write_out_str("$VERSION\n")
+        return 0
+    }
+    if cmd == "hook" {
+        let db_path = default_db_path()
+        let self_cmd = match std.sys.Env.var("BBO_SELF_CMD") {
+            .Some(c) => if !c.is_empty() { c } else { DEFAULT_SELF_CMD }
+            .None => DEFAULT_SELF_CMD
+        }
+        let base = default_prune_policy()
+        let policy = prune_policy_from_env()
+        if policy.interval_secs == base.interval_secs
+            && policy.max_age_secs == base.max_age_secs
+            && policy.max_rows == base.max_rows {
+            return run_hook(db_path, self_cmd)
+        }
+        return run_hook_with_policy(db_path, self_cmd, policy)
+    }
+    if cmd == "expand" {
+        return run_expand(args)
+    }
+    if cmd == "prune" {
+        return run_prune(args)
+    }
+    if cmd == "stats" {
+        return run_stats(args)
+    }
+    if cmd == "stress-write" || cmd == "stress-write-retry" || cmd == "stress-write-imm" || cmd == "stress-write-retry-imm" {
+        if args.len() < 4 {
+            write_err_line("usage: $cmd <db_path> <worker_id> <count>")
+            return 2
+        }
+        let db_path = args[1]
+        let worker_id = args[2]
+        let count = std.num.parse_u64(args[3]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => {
+                write_err_line("invalid count: ${args[3]}")
+                return 2
+            }
+        }
+        let with_retry = cmd == "stress-write-retry" || cmd == "stress-write-retry-imm"
+        let use_imm = cmd == "stress-write-imm" || cmd == "stress-write-retry-imm"
+        return run_stress_write(db_path, worker_id, count, with_retry, use_imm)
+    }
+    if cmd == "count" {
+        if args.len() < 2 {
+            write_err_line("usage: count <db_path>")
+            return 2
+        }
+        let n_res: Result<i64, ArchiveError> = try {
+            .Ok(count_outputs(args[1])?)
+        } catch {
+            e => .Err(e)
+        }
+        match n_res {
+            .Ok(n) => {
+                write_out_str("$n\n")
+                return 0
+            }
+            .Err(e) => {
+                write_err_line("count error: ${archive_error_text(e)}")
+                return 1
+            }
+        }
+    }
+    if cmd == "store-once" {
+        if args.len() < 5 {
+            write_err_line("usage: store-once <db_path> <session_id> <command> <payload>")
+            return 2
+        }
+        let res: Result<StoredOutput, ArchiveError> = try {
+            .Ok(store_output(args[1], args[2], args[3], args[4], unix_now_secs())?)
+        } catch {
+            e => .Err(e)
+        }
+        match res {
+            .Ok(s) => {
+                write_out_str("${s.id}\n")
+                return 0
+            }
+            .Err(e) => {
+                write_err_line("store error: ${archive_error_text(e)}")
+                return 1
+            }
+        }
+    }
+    write_err_line("unknown subcommand: $cmd")
+    2
+}
