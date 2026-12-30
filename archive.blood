@@ -205,8 +205,84 @@ pub fn unix_now_secs() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000_000
 }
 
+priv fn is_drive_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == 47u8 || b == 92u8
+}
+
+priv fn has_drive_prefix(path: str) -> bool {
+    if path.len() < 2 {
+        return false
+    }
+    is_drive_letter(path.byte(0)) && path.byte(1) == 58u8
+}
+
+priv fn is_root_dir(dir: str) -> bool {
+    if dir == "/" || dir == "\\" {
+        return true
+    }
+    if dir.len() == 3 && has_drive_prefix(dir) {
+        return is_path_sep(dir.byte(2))
+    }
+    false
+}
+
+/// Returns the parent directory of `path`, supporting both `/` and `\` separators
+/// and preserving POSIX root (`/`) and Windows drive roots (e.g. `C:\`).
+/// Returns `""` when `path` contains no path separator.
+pub fn parent_dir(path: str) -> str {
+    let n = path.len()
+    if n == 0 {
+        return ""
+    }
+    let has_drive = has_drive_prefix(path)
+    let found = false
+    let sep_idx: u64 = 0
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        if is_path_sep(path.byte(i)) {
+            sep_idx = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return ""
+    }
+    if sep_idx == 0 {
+        return path[0..1].clone()
+    }
+    if has_drive && sep_idx == 2 {
+        return path[0..3].clone()
+    }
+    let end: u64 = sep_idx
+    while end > 0 && is_path_sep(path.byte(end - 1)) {
+        if has_drive && end == 3 {
+            return path[0..3].clone()
+        }
+        end -= 1
+    }
+    if end == 0 {
+        return path[0..1].clone()
+    }
+    path[0..end].clone()
+}
+
+priv fn try_set_file_mode(fd: std.os.Fd, mode: u32) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.set_file_mode(fd, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
 pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { ArchiveError } {
-    if dir.is_empty() || dir == "." {
+    if dir.is_empty() || dir == "." || is_root_dir(dir) {
         return
     }
     let exists = std.sys.Fs.exists(dir) catch {
@@ -218,17 +294,21 @@ pub fn ensure_private_dir(dir: str) needs { std.sys.Fs } fails { ArchiveError } 
         }
         // Create_dir_mode only sets mode on a new leaf; ensure final mode via open+set_file_mode below too.
     }
-    // Best-effort tighten directory permissions to 0o700.
-    let fd_res = try {
-        std.sys.Fs.open(dir, .Read)?
+    // Best-effort tighten directory permissions to 0o700 on POSIX.
+    // Ignore OS errors when directory handles cannot be opened or chmod'd (e.g. Windows).
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(dir, .Read)?)
     } catch {
-        std.sys.IoError { .. } => fail .Io { msg: "failed to open archive directory: $dir" }
+        std.sys.IoError { .. } => .None
     }
-    defer {
-        let _ = try std.sys.Fs.close(move fd_res)
-    }
-    std.sys.set_file_mode(fd_res, 0o700) catch {
-        std.sys.IoError { .. } => fail .Io { msg: "failed to chmod 0700 archive directory: $dir" }
+    match fd_opt {
+        .Some(fd) => {
+            defer {
+                let _ = try std.sys.Fs.close(move fd)
+            }
+            let _ = try_set_file_mode(fd, 0o700)
+        }
+        .None => {}
     }
 }
 
@@ -239,19 +319,14 @@ pub fn ensure_private_file(path: str) needs { std.sys.Fs } fails { ArchiveError 
     defer {
         let _ = try std.sys.Fs.close(move fd)
     }
-    std.sys.set_file_mode(fd, 0o600) catch {
-        std.sys.IoError { .. } => fail .Io { msg: "failed to chmod 0600 db file: $path" }
-    }
+    // Best-effort tighten file permissions to 0o600 on POSIX; ignore unsupported OS errors (e.g. Windows).
+    let _ = try_set_file_mode(fd, 0o600)
 }
 
 priv fn ensure_parent_private(db_path: str) needs { std.sys.Fs } fails { ArchiveError } {
-    match (try std.path.parent(db_path)) {
-        .Ok(parent) => {
-            if !parent.is_empty() && parent != "." {
-                ensure_private_dir(parent)?
-            }
-        }
-        .Err(NotFound { .. }) => return
+    let parent = parent_dir(db_path)
+    if !parent.is_empty() && parent != "." && !is_root_dir(parent) {
+        ensure_private_dir(parent)?
     }
 }
 

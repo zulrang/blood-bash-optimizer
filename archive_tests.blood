@@ -288,3 +288,30 @@ test "archive_stats reports db_bytes and last_prune_at" {
         assert after_prune.last_prune_at == 3050
     }
 }
+
+test "parent_dir handles POSIX and Windows separators" {
+    assert parent_dir("/a/b/c.db") == "/a/b"
+    assert parent_dir("/c.db") == "/"
+    assert parent_dir("c.db") == ""
+    assert parent_dir("") == ""
+    assert parent_dir("///c.db") == "/"
+    assert parent_dir("/a/b//c.db") == "/a/b"
+    assert parent_dir("C:\\Users\\u\\dir\\archive.db") == "C:\\Users\\u\\dir"
+    assert parent_dir("C:\\archive.db") == "C:\\"
+    assert parent_dir("C:\\\\archive.db") == "C:\\"
+    assert parent_dir("C:/archive.db") == "C:/"
+    assert parent_dir("a\\b\\c.db") == "a\\b"
+    assert parent_dir("C:\\a/b\\c.db") == "C:\\a/b"
+    assert parent_dir("/") == "/"
+    assert parent_dir("C:\\") == "C:\\"
+}
+
+test "ensure_private_dir fails when directory cannot be created" {
+    if std.os.windows() {
+        return
+    }
+    provide { std.sys.Host } {
+        let res = try ensure_private_dir("/dev/null/impossible-bbo-dir")
+        assert res.is_err()
+    }
+}

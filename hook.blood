@@ -26,6 +26,22 @@ pub fn default_db_path() -> str needs { std.sys.Env } {
         }
         .None => {}
     }
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(local_app_data) => {
+            if !local_app_data.is_empty() {
+                return std.path.join_in(.Windows, local_app_data, "blood-bash-optimizer\\archive.db")
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(user_profile) => {
+            if !user_profile.is_empty() {
+                return std.path.join_in(.Windows, user_profile, ".local\\state\\blood-bash-optimizer\\archive.db")
+            }
+        }
+        .None => {}
+    }
     ".blood-bash-optimizer-archive.db"
 }
 

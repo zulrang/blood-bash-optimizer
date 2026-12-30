@@ -1,10 +1,10 @@
 # blood-bash-optimizer
 
-A native-compiled Claude Code `PostToolUse` hook for `Bash` written in **Blood `0.0.21`**, using Blood's pure-Blood SQLite 3 library (`bsqlite`) and `std.compress.zstd` for local output archiving.
+A native-compiled Claude Code `PostToolUse` hook for `Bash` written in **Blood `0.0.26`**, using Blood's pure-Blood SQLite 3 library (`bsqlite`) and `std.compress.zstd` for local output archiving.
 
 Zero daemons, zero C FFI dependencies, and ~3–6 ms typical runtime.
 
-> **Status:** Hardened and verified end-to-end on Linux x86-64 (live Claude Code `v2.1.352`, 52 unit tests, 0 lint findings, 20/20 adversarial fail-open checks, 12-way concurrent WAL burst) and macOS arm64 (52 unit tests, 0 lint findings, 6.2 MB Mach-O binary, 12-way concurrent WAL burst, `/usr/bin/sqlite3` interop). See [SPIKE.md](SPIKE.md) for the initial evaluation report.
+> **Status:** Hardened on Blood `0.0.26` with cross-platform support for Linux x86-64, macOS arm64, and Windows x86-64 (54 unit tests, 0 lint findings). See [SPIKE.md](SPIKE.md) for the initial evaluation report.
 
 ## What it does
 
@@ -30,7 +30,7 @@ Zero daemons, zero C FFI dependencies, and ~3–6 ms typical runtime.
 
 ## Build & test
 
-Requires Blood `0.0.21`:
+Requires Blood `0.0.26`:
 
 ```bash
 blood pkg fetch
@@ -62,7 +62,7 @@ blood build --release -o _local/blood-bash-optimizer
 
 ### Environment variables
 
-- `BBO_DB_PATH` — Override archive DB path (`$XDG_STATE_HOME/blood-bash-optimizer/archive.db` or `$HOME/.local/state/blood-bash-optimizer/archive.db`).
+- `BBO_DB_PATH` — Override archive DB path (`$XDG_STATE_HOME/blood-bash-optimizer/archive.db`, `$HOME/.local/state/blood-bash-optimizer/archive.db`, or `%LOCALAPPDATA%\blood-bash-optimizer\archive.db` on Windows).
 - `BBO_SELF_CMD` — Command path printed in the `[Full output archived ...]` footer (defaults to `blood-bash-optimizer`).
 - `BBO_PRUNE_INTERVAL_SECS` — Auto-prune throttle interval in seconds (default `21600` = 6h; set `0` to disable auto-prune).
 - `BBO_MAX_AGE_SECS` — Auto-prune retention age in seconds (default `604800` = 7d).
@@ -70,7 +70,7 @@ blood build --release -o _local/blood-bash-optimizer
 
 ## Layout
 
-- `package.blood` / `package.lock` — Manifest pinned to Blood `0.0.21` (`bsqlite`, `regex`).
+- `package.blood` / `package.lock` — Manifest pinned to Blood `0.0.26` (`bsqlite`, `regex`).
 - `archive.blood` / `archive_tests.blood` — WAL `bsqlite` + `zstd` archive with cold-start `Busy` retry, throttled auto-prune, and stats.
 - `redact.blood` / `redact_tests.blood` — Reusable `regex.Teddy` prefilter + single-pass credential redactor.
 - `compress.blood` / `compress_tests.blood` — Shell chain/pipe/redirect command parser, safety gates, and 11 output handlers.

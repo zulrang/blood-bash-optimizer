@@ -1,6 +1,6 @@
 namespace blood_bash_optimizer
 
-pub const VERSION: str = "blood-bash-optimizer 0.1.0 (blood 0.0.21)"
+pub const VERSION: str = "blood-bash-optimizer 0.1.0 (blood 0.0.26)"
 
 priv fn build_8kb_payload(worker_id: str, seq: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(8400)
