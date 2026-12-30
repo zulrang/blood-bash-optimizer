@@ -4,7 +4,7 @@ A native-compiled Claude Code `PostToolUse` hook for `Bash` written in **Blood `
 
 Zero daemons, zero C FFI dependencies, and ~3–6 ms typical runtime.
 
-> **Status:** Hardened and verified end-to-end against live Claude Code `v2.1.352` on Linux x86-64 (52 unit tests, 0 lint findings, 20/20 adversarial fail-open checks, 12-way concurrent WAL burst). macOS arm64 support is verified separately; Windows is deferred while Blood's Windows toolchain remains experimental. See [SPIKE.md](SPIKE.md) for the initial evaluation report.
+> **Status:** Hardened and verified end-to-end on Linux x86-64 (live Claude Code `v2.1.352`, 52 unit tests, 0 lint findings, 20/20 adversarial fail-open checks, 12-way concurrent WAL burst) and macOS arm64 (52 unit tests, 0 lint findings, 6.2 MB Mach-O binary, 12-way concurrent WAL burst, `/usr/bin/sqlite3` interop). See [SPIKE.md](SPIKE.md) for the initial evaluation report.
 
 ## What it does
 
@@ -33,6 +33,7 @@ Zero daemons, zero C FFI dependencies, and ~3–6 ms typical runtime.
 Requires Blood `0.0.21`:
 
 ```bash
+blood pkg fetch
 blood check
 blood lint archive.blood archive_tests.blood redact.blood redact_tests.blood compress.blood compress_tests.blood hook.blood hook_tests.blood main.blood
 blood test
